@@ -70,6 +70,11 @@ tokio = { version = "1", features = ["test-util", "macros", "rt"] }
 
 [build-dependencies]
 embed-resource = "2"
+# Windows/MSVC only: links the VCRuntime statically while leaving the Universal
+# CRT dynamic, so the release zip does not need the VC++ Redistributable. In the
+# unconditional section because build.rs calls it on every target (it is a no-op
+# off MSVC) and a target-gated build-dependency would not be compiled in.
+static_vcruntime = "3"
 
 # Builds the eBPF object for the Linux per-process proxy. Target-gated so the
 # Windows/macOS builds neither download it nor need rustup. 0.2.1 requires

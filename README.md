@@ -26,6 +26,28 @@ MSVC linker). The project uses the `x86_64-pc-windows-gnullvm` toolchain as a wo
 requires MinGW-w64 installed. See `.cargo/config.toml` for linker configuration. macOS and Linux
 builds are unaffected.
 
+### Static musl release builds (Linux)
+
+The official Linux artifacts are built as fully static musl binaries, so they run on any
+distribution regardless of its glibc version:
+
+```sh
+cargo build --release --target x86_64-unknown-linux-musl
+```
+
+Nothing is `dlopen`ed at run time: the per-process proxy is implemented in-process (aya
+loads the eBPF object embedded in the binary, and the SOCKS5 relay is plain tokio
+sockets), and the `zju-connect` core is spawned as a child process. A fully static binary
+therefore works.
+
+### Windows release builds
+
+The official Windows artifacts link the VCRuntime **statically** while leaving the
+Universal CRT dynamic (`static_vcruntime` in `build.rs`). The UCRT is a component of
+Windows 10+, but `vcruntime140.dll` ships with the VC++ Redistributable — so the released
+`.exe` runs on a stock Windows install with no prerequisites. The per-process proxy
+additionally needs the bundled `windivert/` directory next to it (and admin rights, for
+the WinDivert driver).
 ### Cross-compile from Linux to Windows
 
 ```sh

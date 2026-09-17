@@ -1947,6 +1947,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "static_vcruntime"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ff7589a1859b09232522bb9edf076ca7fcf14ded96685d3fa629db73023ffbb7"
+
+[[package]]
 name = "syn"
 version = "1.0.109"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2959,6 +2965,7 @@ dependencies = [
  "serde",
  "serde_json",
  "socket2",
+ "static_vcruntime",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
