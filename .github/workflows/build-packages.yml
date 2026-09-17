@@ -18,7 +18,19 @@ env:
   APP_NAME: zju-connect-gui
 
 jobs:
-  # ── Linux (x86_64 native + arm64 native) ────────────────────────────
+  # ── Linux (x86_64 native + arm64 native) — static musl ──────────────
+  # Fully static musl binaries: no glibc version dependency, so one
+  # artifact runs on any Linux (musl libc is linked in, not loaded).
+  # rustup's `rust-std` for `*-linux-musl` ships a self-contained musl
+  # `libc.a` plus the crt objects, and each runner already has a native
+  # `cc`, so no musl cross toolchain is required.
+  #
+  # Static linking is compatible with the per-process proxy: it is
+  # implemented in-process (aya loads the eBPF object embedded in the
+  # binary, and the SOCKS5 relay is plain tokio sockets), so nothing is
+  # `dlopen`ed at run time. `zju-connect` is unaffected either: upstream
+  # ships it as an already-static Go binary that is spawned as a child
+  # process.
   build-linux:
     name: Linux (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
@@ -26,9 +38,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
-          - target: aarch64-unknown-linux-gnu
+          - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
 
     steps:
@@ -99,20 +111,38 @@ jobs:
           ZJU_PERPROC_EBPF_TOOLCHAIN: nightly-2026-11-25
         run: cargo build --release --target ${{ matrix.target }}
 
+      # A static musl binary must have no PT_INTERP program header (else it
+      # needs a loader at run time) and no NEEDED entries. Static-PIE keeps
+      # a dynamic section for its own relocations, so checking for the
+      # interpreter alone is not enough.
+      - name: Verify static linkage
+        run: |
+          BIN=target/${{ matrix.target }}/release/${{ env.APP_NAME }}
+          file "$BIN"
+          if readelf -l "$BIN" | grep -q INTERP; then
+            echo "::error::${{ env.APP_NAME }} is dynamically linked (has PT_INTERP)"
+            exit 1
+          fi
+          if readelf -d "$BIN" | grep -q NEEDED; then
+            echo "::error::${{ env.APP_NAME }} has dynamic library dependencies"
+            readelf -d "$BIN" | grep NEEDED
+            exit 1
+          fi
+          echo "OK: ${{ env.APP_NAME }} is statically linked"
+
       - name: Package tarball
         run: |
-          ARCH=${{ matrix.target == 'x86_64-unknown-linux-gnu' && 'x86_64' || 'arm64' }}
+          ARCH=${{ contains(matrix.target, 'aarch64') && 'arm64' || 'x86_64' }}
           mkdir dist
           cp target/${{ matrix.target }}/release/${{ env.APP_NAME }} dist/
-
-          tar -czf ${{ env.APP_NAME }}-linux-${ARCH}.tar.gz -C dist .
-          ls -lh ${{ env.APP_NAME }}-linux-${ARCH}.tar.gz
+          tar -czf ${{ env.APP_NAME }}-linux-${ARCH}-musl.tar.gz -C dist .
+          ls -lh ${{ env.APP_NAME }}-linux-${ARCH}-musl.tar.gz
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ env.APP_NAME }}-linux-${{ matrix.target == 'x86_64-unknown-linux-gnu' && 'x86_64' || 'arm64' }}
-          path: ${{ env.APP_NAME }}-linux-*.tar.gz
+          name: ${{ env.APP_NAME }}-linux-${{ contains(matrix.target, 'aarch64') && 'arm64' || 'x86_64' }}-musl
+          path: ${{ env.APP_NAME }}-linux-*-musl.tar.gz
           if-no-files-found: error
 
   # ── Windows (x86_64 + arm64) ───────────────────────────────────────
