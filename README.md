@@ -252,6 +252,45 @@ a log line explaining why.
   list instead.
 - macOS compiles but is not exercised in CI.
 - The per-process proxy is TCP-only and has no macOS backend.
+- **The per-process proxy does not put name resolution into the tunnel.** A
+  proxied application still resolves hostnames locally, so
+  `mstsc /v:<intranet-host>` / `xfreerdp /v:<intranet-host>` fails unless the
+  name is in the local resolver's database; connecting by IP works. This is a
+  real gap versus a TUN-mode launch, where DNS is hijacked through the tunnel
+  interface.
+
+  It cannot be closed the way the previous integration did it: that relied on a
+  patched proxifier that redirected the listed processes' UDP port 53, and
+  `perproc` has no UDP path at all (the relay is a TCP SOCKS5 relay, and on
+  Windows the capture filter is `tcp` only). What a fix needs, and why it is
+  deferred rather than half-done:
+
+  1. `-dns-server-bind <loopback addr>` on the core. The core's own DNS server is
+     the only resolver in this app that answers through the tunnel in proxy-only
+     mode — it dials the server-issued DNS over the L3 stack, which is built
+     whether or not TUN mode is on. The flag exists upstream
+     (`init.go`, `main.go`); the address must stay inside 127.0.0.0/8 because the
+     listener has no authentication and no source filtering.
+  2. A **probe** before redirecting anything. The core logs "Starting DNS server
+     at ..." *before* it binds, keeps running when the bind fails, and answers
+     `NOERROR` with an empty answer section while the tunnel is coming up — an
+     answer a stub resolver caches as "no such name". Redirecting only after a
+     real answer has been observed is what keeps a failed tunnel from poisoning
+     the resolver cache.
+  3. A **UDP redirect**, which is the expensive part. On Linux the cgroup
+     `connect4` hook fires for `connect()` on a `SOCK_DGRAM` socket as well, so a
+     port-53 arm could rewrite the destination to a loopback UDP relay that
+     forwards to the core's DNS server; that is a new relay (the existing one is
+     TCP) plus a second arm in the eBPF program. Windows has no equivalent: the
+     WinDivert filter would have to capture UDP, and the relay would need a
+     second listener, so it is a separate piece of work per platform.
+  4. A decision about scope: redirecting *all* port 53 or only the allowlisted
+     processes', and whether a truncated UDP answer may be retried over TCP 53
+     (the core's listener is UDP-only, so hijacking the TCP retry would turn a
+     slow lookup into a failure).
+
+  Until that exists the honest workaround is a TUN-mode launch, or adding the
+  name to the local resolver (`/etc/hosts`, or a Windows hosts entry).
 - On GNOME the tray icon requires the AppIndicator/KStatusNotifierItem
   shell extension (KDE Plasma works out of the box).
 - Credentials are stored in plaintext in `gui_settings.json` (0600 on Unix)
