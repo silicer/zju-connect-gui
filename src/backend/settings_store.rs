@@ -1,5 +1,5 @@
 use crate::backend::launch_options::{
-    default_proxybridge_processes, normalize_launch_options, LaunchOptions, DEFAULT_AUTH_TYPE,
+    default_process_proxy_processes, normalize_launch_options, LaunchOptions, DEFAULT_AUTH_TYPE,
     DEFAULT_CLIENT_DATA_FILE, DEFAULT_EIP_AUTO_OPEN, DEFAULT_LOGIN_DOMAIN, DEFAULT_PORT,
     DEFAULT_PROTOCOL, DEFAULT_SECONDARY_DNS_SERVER, DEFAULT_SERVER,
 };
@@ -40,7 +40,7 @@ pub fn default_launch_options() -> LaunchOptions {
     defaults.client_data_file = DEFAULT_CLIENT_DATA_FILE.into();
     defaults.eip_auto_open = DEFAULT_EIP_AUTO_OPEN;
     defaults.tun_mode = true;
-    defaults.proxybridge_processes = default_proxybridge_processes();
+    defaults.process_proxy_processes = default_process_proxy_processes();
     defaults
 }
 
@@ -67,7 +67,7 @@ impl UserSettingsStore {
             .as_object()
             .map(|map| map.contains_key("eipAutoOpen"))
             .unwrap_or(false);
-        let has_proxybridge_processes = raw
+        let has_process_proxy_processes = raw
             .as_object()
             .map(|map| map.contains_key("proxybridgeProcesses"))
             .unwrap_or(false);
@@ -79,8 +79,8 @@ impl UserSettingsStore {
         if !has_eip_auto_open {
             options.eip_auto_open = DEFAULT_EIP_AUTO_OPEN;
         }
-        if !has_proxybridge_processes {
-            options.proxybridge_processes = default_proxybridge_processes();
+        if !has_process_proxy_processes {
+            options.process_proxy_processes = default_process_proxy_processes();
         }
         Ok(options)
     }
@@ -142,13 +142,13 @@ mod tests {
         assert!(defaults.eip_auto_open);
         assert!(defaults.tun_mode);
         assert_eq!(
-            defaults.proxybridge_processes,
-            default_proxybridge_processes()
+            defaults.process_proxy_processes,
+            default_process_proxy_processes()
         );
     }
 
     #[test]
-    fn user_settings_store_load_missing_proxybridge_processes_seeds_default() {
+    fn user_settings_store_load_missing_process_proxy_list_seeds_default() {
         let tmp = tempdir().unwrap();
         let store = UserSettingsStore::new(tmp.path());
         let payload = json!({
@@ -159,13 +159,13 @@ mod tests {
 
         let loaded = store.load().unwrap();
         assert_eq!(
-            loaded.proxybridge_processes,
-            default_proxybridge_processes()
+            loaded.process_proxy_processes,
+            default_process_proxy_processes()
         );
     }
 
     #[test]
-    fn user_settings_store_load_preserves_explicitly_empty_proxybridge_processes() {
+    fn user_settings_store_load_preserves_explicitly_empty_process_proxy_list() {
         let tmp = tempdir().unwrap();
         let store = UserSettingsStore::new(tmp.path());
         let payload = json!({
@@ -176,7 +176,41 @@ mod tests {
         fs::write(tmp.path().join(SETTINGS_FILE_NAME), payload.to_string()).unwrap();
 
         let loaded = store.load().unwrap();
-        assert!(loaded.proxybridge_processes.is_empty());
+        assert!(loaded.process_proxy_processes.is_empty());
+    }
+
+    #[test]
+    fn user_settings_store_keeps_the_legacy_json_keys() {
+        // The settings file format did not change when ProxyBridge was replaced:
+        // an existing `gui_settings.json` keeps working, and `save` still writes
+        // the same keys so an older build can read the file back.
+        let tmp = tempdir().unwrap();
+        let store = UserSettingsStore::new(tmp.path());
+        let payload = json!({
+            "username": "alice",
+            "password": "p",
+            "proxybridgeEnabled": true,
+            "proxybridgeProcesses": ["mstsc.exe"],
+            "proxybridgePath": "C:/old/ProxyBridgeCore.dll",
+        });
+        fs::write(tmp.path().join(SETTINGS_FILE_NAME), payload.to_string()).unwrap();
+
+        let loaded = store.load().unwrap();
+        assert!(loaded.process_proxy_enabled);
+        assert_eq!(
+            loaded.process_proxy_processes,
+            vec!["mstsc.exe".to_string()]
+        );
+        // The legacy DLL path is accepted but dropped: it no longer means anything.
+        assert!(loaded.process_proxy_legacy_path.is_none());
+
+        store.save(loaded).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&fs::read(tmp.path().join(SETTINGS_FILE_NAME)).unwrap())
+                .unwrap();
+        assert_eq!(written["proxybridgeEnabled"], json!(true));
+        assert_eq!(written["proxybridgeProcesses"], json!(["mstsc.exe"]));
+        assert!(written.get("proxybridgePath").is_none());
     }
 
     #[test]

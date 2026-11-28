@@ -19,7 +19,7 @@ const PENDING_CAPACITY: usize = 256;
 /// Wrapper for a ProxyEvent that can be sent through a broadcast channel.
 #[derive(Debug, Clone)]
 pub struct SseEvent {
-    /// SSE event type: "log", "state", "need_input", "need_captcha", "error"
+    /// SSE event type: "log", "state", "need_input", "need_captcha", "proxy_error"
     pub event_type: &'static str,
     /// JSON payload
     pub data: String,
@@ -71,7 +71,12 @@ impl SseEvent {
                 .to_string(),
             },
             ProxyEvent::Error(msg) => Self {
-                event_type: "error",
+                // Not plain `error`: browsers fire a native `error` event on the
+                // EventSource itself when the connection drops, so a business event
+                // named `error` is indistinguishable from a transport failure. The
+                // frontend used to JSON.parse(undefined) on every disconnect and
+                // counted real errors as connection losses.
+                event_type: "proxy_error",
                 data: serde_json::json!({ "message": msg }).to_string(),
             },
         }

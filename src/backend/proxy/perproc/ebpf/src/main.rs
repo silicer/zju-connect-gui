@@ -1,0 +1,589 @@
+//! eBPF programs for per-process proxying on Linux.
+//!
+//! Three hooks, all attached to a cgroup:
+//!
+//! * `cgroup/connect4` and `cgroup/connect6` — rewrite the `sockaddr` the
+//!   application passed to `connect()` so the kernel connects to our loopback
+//!   relay instead. `user_ip4` / `user_port` are writable (network byte order);
+//!   `user_family` is not, so an IPv6 socket is redirected to `::1` and userspace
+//!   binds a real `[::1]` listener next to the IPv4 one.
+//! * `sockops` at `BPF_SOCK_OPS_TCP_CONNECT_CB` — fires *after* the ephemeral
+//!   source port has been assigned and before the SYN is built. The connect
+//!   hook cannot record the source port (it does not exist yet), so the original
+//!   destination is stashed in `COOKIE_DST` under the socket cookie by the
+//!   connect hook, and this hook moves it into `PORT_DST` keyed by the source
+//!   port, together with the caller's `tgid`. Userspace reads `PORT_DST` when
+//!   the relay accepts the connection.
+//!
+//! Only processes in `PROXY_TGIDS` are redirected. Userspace fills that map from
+//! the configured process list, so nothing outside the list is ever touched —
+//! an unselected process keeps its sockets, its source ports and its
+//! `getsockname()` results exactly as before. `SELF_TGIDS` is a hard exclusion
+//! that wins over the allowlist, so a `*` process pattern can never redirect the
+//! relay or the VPN client into itself.
+//!
+//! A fourth program, the `sched/sched_process_exec` tracepoint, streams the tgid
+//! of every newly executed thread group into the `NEW_EVENTS` ring buffer.
+//! Userspace consumes that buffer through `epoll` and decides whether the pid
+//! belongs in `PROXY_TGIDS` **before** it makes its first connection, so a process
+//! started mid-session is proxied from its very first `connect()` rather than
+//! from the next periodic `/proc` scan.
+//!
+//! The kernel side deliberately makes no policy decision about *which* process is
+//! proxied — it only asks "is this tgid in the allowlist". Matching executable
+//! names in BPF is not possible anyway (`bpf_get_current_comm` is unavailable from
+//! `cgroup/sock_addr` and `comm` is truncated at 15 bytes, which would break the
+//! wildcard patterns the UI advertises), so the name → SOCKS5-or-direct decision
+//! stays in userspace where the process list lives.
+
+#![no_std]
+#![no_main]
+
+use aya_ebpf::{
+    bindings::bpf_sock_addr,
+    helpers::generated as helpers,
+    macros::{cgroup_sock_addr, map, sock_ops, tracepoint},
+    maps::{Array, HashMap, RingBuf},
+    programs::{SockAddrContext, SockOpsContext, TracePointContext},
+    EbpfContext,
+};
+
+/// Original destination of a redirected connection, as recorded by the connect
+/// hook. Layout is mirrored exactly in `src/backend/proxy/perproc/linux.rs`.
+///
+/// Addresses are stored in *canonical* (big-endian-meaning) form, so userspace
+/// can hand them straight to `Ipv4Addr::from`/`Ipv6Addr::from` regardless of the
+/// host's endianness.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OrigDst {
+    /// `bpf_ktime_get_ns()` at redirect time. Userspace expires entries for
+    /// connections that never reached the relay (a failed `connect()` leaves the
+    /// port behind with nobody to consume it).
+    pub ts_ns: u64,
+    /// IPv4 destination, canonical order. Valid when `family == AF_INET`.
+    pub ip4: u32,
+    /// Destination port, host byte order.
+    pub port: u32,
+    pub family: u32,
+    /// Thread group of the caller, resolved to a name in userspace.
+    pub tgid: u32,
+    /// IPv6 destination, canonical order. Valid when `family == AF_INET6`.
+    pub ip6: [u32; 4],
+}
+
+pub const AF_INET: u32 = 2;
+pub const AF_INET6: u32 = 10;
+/// `SOCK_STREAM`. The connect hooks also fire for `SOCK_DGRAM`, and rewriting a
+/// UDP `connect()` to the TCP relay port would break DNS and QUIC rather than
+/// proxy them — the relay is a TCP listener and there is no UDP relay.
+const SOCK_STREAM: u32 = 1;
+/// `IPPROTO_TCP`, used as a second opinion on the hook's `protocol` field.
+const IPPROTO_TCP: u32 = 6;
+
+/// `BPF_SOCK_OPS_TCP_CONNECT_CB` — right before an active connection is
+/// initialised, i.e. after the source port exists.
+const BPF_SOCK_OPS_TCP_CONNECT_CB: u32 = 3;
+
+/// How many hard-excluded thread groups fit (the GUI itself, the VPN client).
+const MAX_SELF_TGIDS: u32 = 8;
+
+/// Socket cookie -> original destination, written by the connect hook.
+#[map]
+static COOKIE_DST: HashMap<u64, OrigDst> = HashMap::with_max_entries(4096, 0);
+
+/// (address family, source port) -> original destination, written before the SYN
+/// goes out. Userspace removes the entry when the relay accepts the connection.
+///
+/// The family is part of the key on purpose: an IPv4 and an IPv6 socket can hold
+/// the same ephemeral port number at the same time, and keying on the port alone
+/// would let one connection inherit the other's destination.
+#[map]
+static PORT_DST: HashMap<u64, OrigDst> = HashMap::with_max_entries(4096, 0);
+
+/// Thread groups that may be redirected. Anything not listed is left alone.
+///
+/// Sized for the `*` pattern: a desktop with a few hundred processes plus a build
+/// job (`make -j`, `cargo build`) can easily create a thousand thread groups at
+/// once, and a process whose insert fails is silently *not* proxied — the worst
+/// possible failure mode, because nothing reports it. Dead entries are removed by
+/// the exit tracepoint and the userspace rescan, so the map does not accumulate
+/// stale pids either.
+#[map]
+static PROXY_TGIDS: HashMap<u32, u8> = HashMap::with_max_entries(8192, 0);
+
+/// Single-slot array holding the relay port.
+#[map]
+static RELAY_PORT: Array<u32> = Array::with_max_entries(1, 0);
+
+/// Byte offset of `child_pid` in the `sched_process_fork` tracepoint record.
+///
+/// Filled in by userspace from the kernel's own
+/// `/sys/kernel/tracing/events/sched/sched_process_fork/format` at start-up,
+/// because the offset depends on how the kernel lays out the `__string` comm
+/// fields (which changed when `__string` moved from a fixed `char[]` to a dynamic
+/// array). A hardcoded offset silently reads the wrong bytes on the other layout.
+static FORK_CHILD_OFFSET: Array<u32> = Array::with_max_entries(1, 0);
+
+/// Thread groups that must never be redirected, whatever the allowlist says.
+///
+/// Slot 0 is the GUI's own pid, slot 1 is the VPN client child process (rewritten
+/// on every reconnect), slots 2.. are spares.
+#[map]
+static SELF_TGIDS: Array<u32> = Array::with_max_entries(MAX_SELF_TGIDS, 0);
+
+/// tgid of every thread group that just called `execve()`, as a ring buffer.
+///
+/// A ring buffer rather than a hash map because userspace must be *woken* by the
+/// event: an insert into a plain map is invisible until somebody polls it, which
+/// would put this back on the 10-second sweep and defeat the whole point. The
+/// consumer blocks in `epoll` on this map's fd and reacts in microseconds, so a
+/// process that connects immediately after starting is already in the allowlist.
+///
+/// 64 KiB rather than 4 KiB: `BPF_MAP_TYPE_RINGBUF` requires `max_entries` to be a
+/// power of two that is at least `PAGE_SIZE`, and arm64 kernels are routinely built
+/// with 16 KiB or 64 KiB pages. A 4 KiB ring makes `BPF_MAP_CREATE` fail with
+/// `EINVAL` on those kernels, which would take the whole eBPF object (and therefore
+/// per-process proxying) down with it. 64 KiB is also large enough to absorb an exec
+/// storm (~4,000 records) instead of dropping events that the sweep then has to
+/// rediscover.
+#[map]
+static NEW_EVENTS: RingBuf = RingBuf::with_byte_size(64 * 1024, 0);
+
+/// `127.0.0.1` in memory order.
+const LOOPBACK_V4_BYTES: [u8; 4] = [127, 0, 0, 1];
+/// `::1`, one word per four bytes, in the memory (network) order the kernel
+/// expects in `user_ip6`.
+///
+/// The v4-mapped `::ffff:127.0.0.1` would be a tempting alternative (a plain IPv4
+/// listener accepts it), but a socket created with `IPV6_V6ONLY` refuses to connect
+/// to a v4-mapped destination with `ENETUNREACH`, and `user_family` is read-only in
+/// this hook, so the family cannot be changed. Userspace therefore binds a real
+/// `[::1]` listener alongside the IPv4 one.
+const LOOPBACK_V6_WORDS: [u32; 4] = [0, 0, 0, u32::from_ne_bytes([0, 0, 0, 1])];
+
+/// The `sockaddr` fields a connect hook needs, copied out of the context.
+///
+/// Reading them into locals first (instead of holding a `&bpf_sock_addr`) keeps the
+/// rewrite below free of aliasing questions: the pointer the kernel hands us is the
+/// same memory a later `(*ptr).user_ip4 = …` writes to, and a live shared reference
+/// across that write would be undefined behaviour as far as Rust is concerned, while
+/// the verifier does not care either way.
+#[derive(Clone, Copy)]
+struct Fields {
+    type_: u32,
+    protocol: u32,
+    user_port: u32,
+    /// Set by [`read_v4_fields`] only; `connect6` leaves it zero.
+    user_ip4: u32,
+    /// Set by [`read_v6_fields`] only; `connect4` leaves it zero.
+    ip6: [u32; 4],
+}
+
+/// Read the fields a `BPF_CGROUP_INET4_CONNECT` program may touch.
+///
+/// The two families are split on purpose. `sock_addr_is_valid_access()`
+/// (net/core/filter.c) rejects `user_ip6` from an IPv4 attach type and `user_ip4`
+/// from an IPv6 one — a shared reader that loads both only works because LLVM drops
+/// the unused loads, which would break the moment the field is used or the code is
+/// built without optimisation. Keeping the accesses in separate functions makes the
+/// verifier's rule structural instead of accidental.
+#[inline(always)]
+fn read_v4_fields(ptr: *mut bpf_sock_addr) -> Option<Fields> {
+    if ptr.is_null() {
+        return None;
+    }
+    Some(Fields {
+        type_: unsafe { (*ptr).type_ },
+        protocol: unsafe { (*ptr).protocol },
+        user_port: unsafe { (*ptr).user_port },
+        user_ip4: unsafe { (*ptr).user_ip4 },
+        ip6: [0; 4],
+    })
+}
+
+/// Read the fields a `BPF_CGROUP_INET6_CONNECT` program may touch (see
+/// [`read_v4_fields`] for why the families are not merged).
+#[inline(always)]
+fn read_v6_fields(ptr: *mut bpf_sock_addr) -> Option<Fields> {
+    if ptr.is_null() {
+        return None;
+    }
+    Some(Fields {
+        type_: unsafe { (*ptr).type_ },
+        protocol: unsafe { (*ptr).protocol },
+        user_port: unsafe { (*ptr).user_port },
+        user_ip4: 0,
+        ip6: unsafe { (*ptr).user_ip6 },
+    })
+}
+
+#[inline(always)]
+fn current_tgid() -> u32 {
+    (unsafe { helpers::bpf_get_current_pid_tgid() } >> 32) as u32
+}
+
+#[inline(always)]
+fn relay_port() -> Option<u32> {
+    RELAY_PORT.get(0).copied()
+}
+
+/// Hard exclusion: the GUI process and the VPN client it spawns.
+#[inline(always)]
+fn is_excluded(tgid: u32) -> bool {
+    let mut index = 0;
+    while index < MAX_SELF_TGIDS {
+        match SELF_TGIDS.get(index) {
+            Some(entry) => {
+                let entry = *entry;
+                if entry != 0 && entry == tgid {
+                    return true;
+                }
+            }
+            None => break,
+        }
+        index += 1;
+    }
+    false
+}
+
+#[inline(always)]
+fn is_selected(tgid: u32) -> bool {
+    unsafe { PROXY_TGIDS.get(&tgid) }.is_some()
+}
+
+#[inline(always)]
+fn now_ns() -> u64 {
+    unsafe { helpers::bpf_ktime_get_ns() }
+}
+
+#[inline(always)]
+fn socket_cookie(sock_addr: *mut bpf_sock_addr) -> u64 {
+    unsafe { helpers::bpf_get_socket_cookie(sock_addr.cast()) }
+}
+
+#[inline(always)]
+fn read_port(user_port: u32) -> u32 {
+    // The kernel converter copies `sin_port` (network order) into the low two
+    // bytes of a `u32`; reading that as a host integer on a little-endian host
+    // byte-swaps it, so `from_be` gives back the port number.
+    u32::from(u16::from_be((user_port & 0xffff) as u16))
+}
+
+#[inline(always)]
+fn write_port(port: u16) -> u32 {
+    u32::from(u16::to_be(port))
+}
+
+/// Key of [`PORT_DST`]: the address family in the high half, the port in the low.
+#[inline(always)]
+fn port_key(family: u32, port: u32) -> u64 {
+    ((family as u64) << 32) | (port as u64)
+}
+
+#[inline(always)]
+fn should_redirect(destination: u32) -> bool {
+    let tgid = current_tgid();
+    if is_excluded(tgid) || !is_selected(tgid) {
+        return false;
+    }
+    // Loopback (the SOCKS listener and the relay), the 0.0.0.0 placeholder,
+    // broadcast and the whole reserved/experimental 240/4 block (which contains
+    // the limited broadcast address) are not real TCP targets for us.
+    if destination >> 24 == 127 || destination == 0 {
+        return false;
+    }
+    destination & 0xf000_0000 != 0xe000_0000 && destination & 0xf000_0000 != 0xf000_0000
+}
+
+/// IPv6 destinations that must keep their direct behaviour.
+///
+/// `canonical` is the address in reading order (word 0 = most significant 32 bits),
+/// which is also how `Ipv6Addr` displays it, so the checks below read like the text
+/// form of the address rather than a pile of masks. Everything here is either not
+/// routable, not a real TCP peer, or already ours:
+///
+/// * `::` and `::1` — unspecified and loopback.
+/// * `::ffff:127.0.0.0/8` — the IPv4 loopback range in mapped form (the relay and
+///   the SOCKS listener).
+/// * `::ffff:0.0.0.0`, `::ffff:224.0.0.0/4`, `::ffff:240.0.0.0/4` — the v4
+///   unspecified placeholder, multicast and the reserved/broadcast block, all of
+///   which `connect4` already refuses; a v4-mapped socket takes this hook instead.
+/// * `fe80::/10` — link-local, where a redirect to loopback would break neighbour
+///   discovery and device-local services.
+/// * `ff00::/8` — IPv6 multicast.
+///
+/// A v6 target outside these ranges is a plain unicast address and gets proxied.
+#[inline(always)]
+fn should_leave_v6_alone(canonical: [u32; 4]) -> bool {
+    let unspecified_v6 = canonical == [0, 0, 0, 0];
+    let loopback_v6 = canonical == [0, 0, 0, 1];
+    if unspecified_v6 || loopback_v6 {
+        return true;
+    }
+    let v4_mapped = canonical[0] == 0 && canonical[1] == 0 && canonical[2] == 0x0000_ffff;
+    if v4_mapped {
+        let v4 = canonical[3];
+        let first_octet = v4 >> 24;
+        // 0/8 placeholder, 127/8 loopback, 224/4 multicast, 240/4 reserved.
+        if first_octet == 0 || first_octet == 127 {
+            return true;
+        }
+        if v4 & 0xf000_0000 == 0xe000_0000 || v4 & 0xf000_0000 == 0xf000_0000 {
+            return true;
+        }
+    }
+    // fe80::/10 link-local, ff00::/8 multicast.
+    if canonical[0] & 0xffc0_0000 == 0xfe80_0000 || canonical[0] & 0xff00_0000 == 0xff00_0000 {
+        return true;
+    }
+    false
+}
+
+/// Is this the TCP socket we can proxy?
+///
+/// `cgroup/connect4` and `cgroup/connect6` fire for **every** `connect()` on the
+/// cgroup, including `SOCK_DGRAM` sockets. The relay is a TCP listener with no UDP
+/// support, so redirecting a UDP `connect()` would take DNS and QUIC down instead
+/// of proxying them — and a UDP socket would also leave a stale `COOKIE_DST`
+/// entry behind forever, because UDP never reaches the `sockops`
+/// `BPF_SOCK_OPS_TCP_CONNECT_CB` hook that consumes it.
+#[inline(always)]
+fn is_tcp(fields: &Fields) -> bool {
+    // `type` maps to `sk->sk_type`, i.e. the value from `socket()`. Mask off the
+    // `SOCK_*` flag bits so `SOCK_STREAM | SOCK_NONBLOCK` still counts.
+    fields.type_ & 0xf == SOCK_STREAM && fields.protocol == IPPROTO_TCP
+}
+
+#[cgroup_sock_addr(connect4)]
+pub fn connect4(ctx: SockAddrContext) -> i32 {
+    let ptr = ctx.sock_addr;
+    let Some(fields) = read_v4_fields(ptr) else {
+        return 1;
+    };
+    let Some(port) = relay_port() else {
+        return 1;
+    };
+    let destination = u32::from_be(fields.user_ip4);
+    if !is_tcp(&fields) || !should_redirect(destination) {
+        return 1;
+    }
+
+    // Record the original destination *before* rewriting. Without a cookie the
+    // relay cannot know where the connection was meant to go, so a rewrite would
+    // send it to a listener that immediately drops it; a failed insert is treated
+    // the same way and the connection stays direct.
+    if !record_destination(
+        ptr,
+        OrigDst {
+            ts_ns: now_ns(),
+            ip4: destination,
+            port: read_port(fields.user_port),
+            family: AF_INET,
+            tgid: current_tgid(),
+            ip6: [0; 4],
+        },
+    ) {
+        return 1;
+    }
+
+    unsafe {
+        (*ptr).user_ip4 = u32::from_ne_bytes(LOOPBACK_V4_BYTES);
+        (*ptr).user_port = write_port(port as u16);
+    }
+    1
+}
+
+#[cgroup_sock_addr(connect6)]
+pub fn connect6(ctx: SockAddrContext) -> i32 {
+    let ptr = ctx.sock_addr;
+    let Some(fields) = read_v6_fields(ptr) else {
+        return 1;
+    };
+    let Some(port) = relay_port() else {
+        return 1;
+    };
+    let tgid = current_tgid();
+    if !is_tcp(&fields) || is_excluded(tgid) || !is_selected(tgid) {
+        return 1;
+    }
+
+    let words = fields.ip6;
+    // Canonical form: word 0 is the most significant 32 bits.
+    let canonical = [
+        u32::from_be(words[0]),
+        u32::from_be(words[1]),
+        u32::from_be(words[2]),
+        u32::from_be(words[3]),
+    ];
+    if should_leave_v6_alone(canonical) {
+        return 1;
+    }
+
+    if !record_destination(
+        ptr,
+        OrigDst {
+            ts_ns: now_ns(),
+            ip4: 0,
+            port: read_port(fields.user_port),
+            family: AF_INET6,
+            tgid,
+            ip6: canonical,
+        },
+    ) {
+        return 1;
+    }
+
+    unsafe {
+        (*ptr).user_ip6 = LOOPBACK_V6_WORDS;
+        (*ptr).user_port = write_port(port as u16);
+    }
+    1
+}
+
+/// Stash the original destination under the socket cookie.
+///
+/// Returns whether the record is in place. A socket without a cookie (or a full
+/// map) must not be redirected: the relay looks the destination up by source port
+/// and would drop the connection, which is a much worse outcome than leaving it
+/// unproxied.
+#[inline(always)]
+fn record_destination(sock_addr: *mut bpf_sock_addr, dst: OrigDst) -> bool {
+    let cookie = socket_cookie(sock_addr);
+    if cookie == 0 {
+        return false;
+    }
+    COOKIE_DST.insert(&cookie, &dst, 0).is_ok()
+}
+
+#[sock_ops]
+pub fn record_source_port(ctx: SockOpsContext) -> u32 {
+    if ctx.op() != BPF_SOCK_OPS_TCP_CONNECT_CB {
+        return 0;
+    }
+    let cookie = unsafe { helpers::bpf_get_socket_cookie(ctx.as_ptr().cast()) };
+    if cookie == 0 {
+        return 0;
+    }
+    let Some(dst) = (unsafe { COOKIE_DST.get(&cookie) }).copied() else {
+        return 0;
+    };
+    // `local_port` is the raw `skc_num`, i.e. already in host byte order.
+    let source_port = ctx.local_port() & 0xffff;
+    let _ = PORT_DST.insert(&port_key(ctx.family(), source_port), &dst, 0);
+    let _ = COOKIE_DST.remove(&cookie);
+    0
+}
+
+/// Report every successful `execve()` so userspace can extend the allowlist
+/// immediately instead of waiting for its next periodic scan.
+///
+/// The tracepoint's payload is not read at all: only the fact that *some* process
+/// just started matters, and `bpf_get_current_pid_tgid` gives us its tgid. A
+/// false positive is harmless (userspace re-reads `/proc` and either adds the pid
+/// or drops it again), while missing the event costs the first proxied connection
+/// of that process.
+///
+/// The write goes to a ring buffer so userspace is woken by `epoll` on the map fd.
+/// A full ring buffer (a `make -j64` storm) drops the event rather than blocking;
+/// the periodic `/proc` scan is still there as the backstop for exactly that case.
+#[tracepoint(name = "sched_process_exec", category = "sched")]
+pub fn note_exec(_ctx: TracePointContext) -> u32 {
+    let tgid = current_tgid();
+    if tgid != 0 {
+        let _ = NEW_EVENTS.output::<u32>(&tgid, 0);
+    }
+    0
+}
+
+/// Drop a thread group from the allowlist and the exclusion array when it exits.
+///
+/// The periodic `/proc` scan does this too, but only every 10 s: with a `*`
+/// pattern and a build job creating and destroying thousands of processes, that is
+/// long enough for the 8192-entry map to fill with the dead, and the next process
+/// that *should* be proxied then fails to insert — silently going out unproxied.
+///
+/// The payload is not read: the exiting thread group is the current one, which
+/// makes this immune to the tracepoint's field offsets changing between kernels.
+///
+/// The tracepoint fires for **every thread**, not only for the process: a browser or
+/// an RDP client exiting one worker thread would otherwise drop the whole process
+/// from the allowlist while it is still running. `bpf_get_current_pid_tgid` returns
+/// the thread id in the low half and the thread group id in the high half, so
+/// `pid == tgid` identifies the group leader, i.e. a real process exit. (A process
+/// whose *leader* exits first while other threads keep running — `pthread_exit` in
+/// `main` — would still be dropped early; the periodic `/proc` scan puts it back.)
+#[tracepoint(name = "sched_process_exit", category = "sched")]
+pub fn note_exit(_ctx: TracePointContext) -> u32 {
+    let id = unsafe { helpers::bpf_get_current_pid_tgid() };
+    let pid = id as u32;
+    let tgid = (id >> 32) as u32;
+    if tgid == 0 || pid != tgid {
+        return 0;
+    }
+    let _ = PROXY_TGIDS.remove(&tgid);
+    // A reconnect reuses the VPN client's pid slot; clearing it here means a
+    // recycled pid is never spuriously excluded. Slot 0 is our own pid and is never
+    // going to exit while this program is loaded, so it is skipped.
+    let mut index = 1;
+    while index < MAX_SELF_TGIDS {
+        match SELF_TGIDS.get(index) {
+            Some(entry) => {
+                if *entry == tgid {
+                    let _ = SELF_TGIDS.set(index, 0u32, 0);
+                    break;
+                }
+            }
+            None => break,
+        }
+        index += 1;
+    }
+    0
+}
+
+/// Hand a forked child of an already-selected process to userspace.
+///
+/// `fork()` without a following `exec()` never fires `sched_process_exec`, so a
+/// daemon that forks workers which then connect (rather than exec a new image) would
+/// stay invisible until the next `/proc` scan — and its first connection would go
+/// out unproxied.
+///
+/// The parent is `current`: this tracepoint runs in the parent's context, so its
+/// thread group is exactly `bpf_get_current_pid_tgid() >> 32` and no record field is
+/// needed for it.
+///
+/// The child is *reported*, not inserted. This tracepoint also fires for plain
+/// thread creation (the kernel calls it unconditionally from `kernel_clone()`), and
+/// `child_pid` is then a thread id rather than a thread group id. Writing those into
+/// `PROXY_TGIDS` would fill the map with ids that can never own a socket, and a full
+/// map makes later selections silently fail. Userspace has the means to tell them
+/// apart, so the decision belongs there.
+///
+/// The record offset is not hardcoded: see [`FORK_CHILD_OFFSET`].
+#[tracepoint(name = "sched_process_fork", category = "sched")]
+pub fn note_fork(ctx: TracePointContext) -> u32 {
+    let Some(offset) = FORK_CHILD_OFFSET.get(0).copied() else {
+        return 0;
+    };
+    let id = unsafe { helpers::bpf_get_current_pid_tgid() };
+    let parent = (id >> 32) as u32;
+    if parent == 0 || is_excluded(parent) || !is_selected(parent) {
+        return 0;
+    }
+    let child = match unsafe { ctx.read_at::<i32>(offset as usize) } {
+        Ok(pid) => pid,
+        Err(_) => return 0,
+    };
+    if child <= 0 || child as u32 == parent {
+        return 0;
+    }
+    let _ = NEW_EVENTS.output::<u32>(&(child as u32), 0);
+    0
+}
+
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    // BPF programs have nowhere to unwind to; the verifier rejects calls out of
+    // a panic path anyway.
+    loop {}
+}

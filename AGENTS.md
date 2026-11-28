@@ -9,7 +9,7 @@ this repository.
 - UI: Web frontend served by axum on localhost (Alpine.js + Pico.css + SSE).
 - Async: tokio multi-thread runtime; child supervision lives in
   `src/backend/proxy/manager.rs`.
-- Frontend libraries (Alpine.js, Pico.css, htmx) are embedded via `include_str!`
+- Frontend libraries (Alpine.js, Pico.css) are embedded via `include_str!`
   in `src/web/assets.rs` at compile time — no CDN dependency at runtime.
 
 ## Hard rules
@@ -24,6 +24,11 @@ this repository.
   the child from any console handle, which breaks `GenerateConsoleCtrlEvent`.
   The hidden console allocated by `platform::init_console_for_signaling` is
   load-bearing.
+- **Don't re-introduce a third-party proxifier** (ProxyBridge, Proxifier, ...)
+  for the per-process proxy. It is implemented in `proxy::perproc`: WinDivert
+  packet reflection on Windows, cgroup/eBPF socket-address rewriting on Linux.
+  Both replace the library completely — no DLL/so loading, no in-process relay
+  owned by someone else.
 
 ## Where things live
 
@@ -40,8 +45,14 @@ src/
     proxy/                     supervisor + helpers
       manager.rs               ProxyManager, supervise_child task,
                                retry/readiness/eip-open generation logic
-      proxybridge.rs           in-process libproxybridge.so / ProxyBridgeCore.dll
-                               binding (dlopen + C API; macOS stubbed out)
+      perproc/                 per-process proxy (no third-party proxifier)
+        mod.rs                 ProcessPolicy, PerProcProxy facade, is_active
+        relay.rs               userspace SOCKS5 relay + NAT table/resolver
+        socks5.rs              minimal SOCKS5 client (CONNECT, RFC 1928/1929)
+        packet.rs              IPv4/IPv6 TCP parse + in-place rewrite
+        windows.rs             WinDivert capture, SYN reflection (x86_64)
+        linux.rs               aya loader: cgroup/connect4+connect6+sockops
+        ebpf/                  #![no_std] eBPF crate (workspace member)
       windivert.rs             WinDivert kernel driver ensure/install/start
                                (Windows only, no-op elsewhere)
       logs.rs                  chunked stream reader + prompt detection
@@ -76,7 +87,6 @@ web/
                                buttons, status pill, SSE event handlers
   static/
     alpine.min.js              Alpine.js 3.14.1
-    htmx.min.js                htmx 1.9.12
     pico.min.css               Pico.css v2
 tests/
   proxy_manager.rs             integration tests with shell-script mock binary
@@ -116,7 +126,7 @@ tests/
 | POST | `/api/submit-input` | Submit SMS/callback input or captcha coordinates (`value` + optional `kind`) |
 | POST | `/api/elevate` | Trigger elevation flow (Windows only; no-op signal on other OSes) |
 | GET | `/api/status` | Snapshot of current proxy state |
-| GET | `/api/events` | SSE stream: log, state, need_input, need_captcha, error |
+| GET | `/api/events` | SSE stream: log, state, need_input, need_captcha, proxy_error |
 | GET | `/` | Serve index.html |
 | GET | `/static/{path}` | Serve embedded static files |
 
@@ -130,10 +140,17 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ```
 
+Set `ZJU_PERPROC_SKIP_EBPF=1` to skip the eBPF build when no nightly toolchain
+is available; the app still builds and runs, and the per-process proxy simply
+refuses to start on Linux with an actionable message.
+
 ## What's deferred (intentionally)
 
 - Native file picker for the EIP browser path (manual paste only)
 - macOS validation (compiles, not exercised on CI)
+- UDP proxying: the per-process proxy is TCP-only on both platforms (RDP falls
+  back to TCP when the UDP transport cannot be proxied, so this is a
+  performance limitation rather than a functional one)
 
 ## Known build pitfalls
 

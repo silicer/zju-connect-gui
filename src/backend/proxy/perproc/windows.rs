@@ -1,0 +1,1278 @@
+//! Windows interception: WinDivert network-layer redirect.
+//!
+//! The mechanism is the one proxifyre/Proxifier users are used to, but with the
+//! failure modes of the old ProxyBridge integration designed out:
+//!
+//! * **No per-source-port decision cache.** Every fresh SYN (`SYN && !ACK`)
+//!   re-resolves the owning process and re-decides. A port that was used by a
+//!   direct connection five minutes ago therefore cannot poison this one — that
+//!   stale-bitmap design is what made the previous integration "work at first
+//!   and degrade over hours".
+//! * **The relay's own sockets are never redirected.** Two independent guards:
+//!   the SOCKS5 endpoint address is passed through unconditionally, and any
+//!   packet from our own PID is passed through. Without them a relay upstream
+//!   socket can be captured into the relay it belongs to and the application
+//!   hangs while the VPN log still shows a connection.
+//! * **Every failure is visible.** A SYN that cannot be attributed to a process
+//!   is passed through instead of being silently dropped, and count of such
+//!   packets is reported in the log so the user can tell "policy does not match
+//!   the executable" from "the tunnel is broken".
+//!
+//! Flow of one proxied connection:
+//!
+//! ```text
+//! app  L:sp -> R:dp   (outbound SYN, captured)
+//!      swapped + dstport := relay   -> reinjected as INBOUND R:sp -> L:relay
+//! relay accepts a socket whose peer is R:sp on L:relay  => NatKey{L, R, sp}
+//! relay replies L:relay -> R:sp (outbound, captured)
+//!      swapped + srcport := dp      -> reinjected as INBOUND R:dp -> L:sp
+//! app  sees a normal answer from R:dp and never knows
+//! ```
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use windows::core::PCSTR;
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_INSUFFICIENT_BUFFER, HANDLE, HMODULE, NO_ERROR,
+};
+use windows::Win32::NetworkManagement::IpHelper::{
+    GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_DELETE_TCB,
+    MIB_TCP_STATE_LISTEN, MIB_TCP_STATE_SYN_SENT, MIB_TCP_STATE_TIME_WAIT, TCP_TABLE_OWNER_PID_ALL,
+};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+
+use super::packet::{self, PacketInfo};
+use super::{Interceptor, ProcessPolicy, StartError, Sweepable};
+use crate::backend::proxy::perproc::relay::{
+    InsertOutcome, NatEntry, NatKey, NatTable, RelayObserver, Route, Target,
+};
+
+/// WinDivert filter. Loopback traffic is excluded: the SOCKS listener lives on
+/// 127.0.0.1 and the relay's own upstream sockets must never be touched.
+///
+/// `ip` restricts the capture to IPv4 on purpose: process attribution uses
+/// `GetExtendedTcpTable(AF_INET)` and the relay binds `0.0.0.0`, so an IPv6 SYNs
+/// would be captured, fail to resolve an owner and then be forwarded unchanged
+/// after burning every deferred retry. Until there is an `AF_INET6` lookup and a
+/// dual-stack relay, IPv6 TCP simply keeps its unproxied behaviour.
+const FILTER: &str = "outbound and !loopback and ip and tcp";
+const WINDIVERT_LAYER_NETWORK: u32 = 0;
+const WINDIVERT_PRIORITY: i16 = 0;
+const WINDIVERT_FLAG_NONE: u64 = 0;
+
+const WINDIVERT_PARAM_QUEUE_LENGTH: u32 = 0;
+const WINDIVERT_PARAM_QUEUE_SIZE: u32 = 2;
+const QUEUE_LENGTH: u64 = 8192;
+const QUEUE_SIZE: u64 = 8 * 1024 * 1024;
+/// `WINDIVERT_SHUTDOWN_RECV` — makes a blocked `WinDivertRecv` return.
+const WINDIVERT_SHUTDOWN_RECV: u32 = 1;
+
+const MAX_PACKET_SIZE: usize = 0xFFFF;
+/// WinDivert returns this when the handle was shut down; it is not an error.
+const ERROR_NO_DATA: i32 = 232;
+
+/// How long a SYN whose owner cannot be resolved yet is retried. The socket is
+/// created before the TCP table is updated, so the very first SYN of a
+/// connection occasionally has no owning row — retrying a few milliseconds later
+/// resolves it. This is the "deferred SYN" pattern from proxidize and it is what
+/// keeps a fast reconnect (RDP auto-reconnect) from falling out of the proxy.
+const DEFERRED_RETRIES: usize = 15;
+const DEFERRED_DELAY: Duration = Duration::from_millis(2);
+const DEFERRED_QUEUE: usize = 4096;
+/// How many queued SYNs one deferred round handles before sleeping. The thread is
+/// shared by every process on the machine, so a batch bounds the head-of-line delay
+/// a single unresolved handshake can impose on the others: without it, each packet
+/// paid the full `DEFERRED_RETRIES × DEFERRED_DELAY` backoff on its own.
+const DEFERRED_BATCH: usize = 256;
+
+/// PID lookups are a syscall plus a linear scan of every TCP row; cache them.
+///
+/// Kept short: the cache is a positive-only hint for *one* connection's packets,
+/// and it is dropped explicitly when a fresh SYN reuses the source port.
+const PID_CACHE_TTL: Duration = Duration::from_secs(5);
+/// A flow entry that never got a rule decision is remembered for this long so a
+/// retransmitted SYN does not repeat the lookup.
+const UNKNOWN_TTL: Duration = Duration::from_secs(2);
+
+// ---------------------------------------------------------------------------
+// WinDivert FFI, resolved at runtime
+// ---------------------------------------------------------------------------
+
+type FnOpen = unsafe extern "system" fn(*const u8, u32, i16, u64) -> HANDLE;
+type FnRecv = unsafe extern "system" fn(HANDLE, *mut c_void, u32, *mut u32, *mut Address) -> i32;
+type FnSend =
+    unsafe extern "system" fn(HANDLE, *const c_void, u32, *mut u32, *const Address) -> i32;
+type FnSetParam = unsafe extern "system" fn(HANDLE, u32, u64) -> i32;
+type FnShutdown = unsafe extern "system" fn(HANDLE, u32) -> i32;
+type FnClose = unsafe extern "system" fn(HANDLE) -> i32;
+
+/// `WINDIVERT_ADDRESS`, 80 bytes, `#[repr(C)]` — the layout is part of the
+/// driver ABI and has not changed since 1.0.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Address {
+    timestamp: i64,
+    bits: u32,
+    reserved: u32,
+    data: [u8; 64],
+}
+
+const BIT_OUTBOUND: u32 = 17;
+const BIT_LOOPBACK: u32 = 18;
+/// "Injected by another program" (bit 19). Never set by this implementation: the
+/// driver decrements the TTL of impostor packets, which would drop a reflected
+/// packet whose TTL is already 1. Named (test-only) so the invariant below stays
+/// readable instead of a magic `0x0008_0000`.
+#[cfg(test)]
+const BIT_IMPOSTOR: u32 = 19;
+const BIT_IPV6: u32 = 20;
+const BIT_IP_CHECKSUM: u32 = 21;
+const BIT_TCP_CHECKSUM: u32 = 22;
+
+impl Address {
+    fn flag(&self, bit: u32) -> bool {
+        self.bits & (1u32 << bit) != 0
+    }
+
+    fn set_flag(&mut self, bit: u32, value: bool) {
+        if value {
+            self.bits |= 1u32 << bit;
+        } else {
+            self.bits &= !(1u32 << bit);
+        }
+    }
+
+    pub fn is_outbound(&self) -> bool {
+        self.flag(BIT_OUTBOUND)
+    }
+
+    pub fn set_outbound(&mut self, value: bool) {
+        self.set_flag(BIT_OUTBOUND, value);
+    }
+
+    pub fn is_ipv6(&self) -> bool {
+        self.flag(BIT_IPV6)
+    }
+
+    pub fn is_loopback(&self) -> bool {
+        self.flag(BIT_LOOPBACK)
+    }
+
+    /// Mark the packet's checksums as already valid.
+    ///
+    /// Captured outbound packets normally carry the "checksum not computed" state
+    /// because the NIC does the work in hardware, so WinDivert reports bit 21/22
+    /// clear. We recompute them in `packet::update_checksums`, and telling the
+    /// driver they are valid keeps it from recomputing (or from rejecting) them on
+    /// reinjection.
+    pub fn set_checksums_valid(&mut self, is_ipv6: bool) {
+        if !is_ipv6 {
+            self.set_flag(BIT_IP_CHECKSUM, true);
+        }
+        self.set_flag(BIT_TCP_CHECKSUM, true);
+    }
+}
+
+struct Api {
+    open: FnOpen,
+    recv: FnRecv,
+    send: FnSend,
+    set_param: FnSetParam,
+    shutdown: FnShutdown,
+    close: FnClose,
+}
+
+// SAFETY: the fn pointers are plain code addresses in a DLL that lives for the
+// whole process lifetime; WinDivert itself is documented as thread-safe.
+unsafe impl Send for Api {}
+unsafe impl Sync for Api {}
+
+/// Load `WinDivert.dll` and resolve the entry points.
+///
+/// The DLL is loaded by absolute path from one of the places the package can put
+/// it, in the same order `windivert::ensure_windivert_driver` looks for the
+/// driver. Passing `LOAD_WITH_ALTERED_SEARCH_PATH` for a bare relative file name
+/// is explicitly undefined behaviour in the Win32 documentation, so it is only
+/// used with a full path; the last attempt is a plain load that lets the normal
+/// search order (including `PATH`) find it.
+fn load_api(app_dir: &Path) -> Result<&'static Api, String> {
+    static API: OnceLock<Result<Api, String>> = OnceLock::new();
+    API.get_or_init(|| load_api_inner(app_dir))
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
+fn load_api_inner(app_dir: &Path) -> Result<Api, String> {
+    let module = load_module(app_dir)?;
+
+    unsafe fn symbol<T>(module: HMODULE, name: &str) -> Result<T, String> {
+        let mut buffer = Vec::with_capacity(name.len() + 1);
+        buffer.extend_from_slice(name.as_bytes());
+        buffer.push(0);
+        let address = unsafe { GetProcAddress(module, PCSTR(buffer.as_ptr())) }
+            .ok_or_else(|| format!("WinDivert.dll is missing the export {name}"))?;
+        // SAFETY: the caller knows the signature; WinDivert's ABI is stable.
+        Ok(
+            unsafe {
+                std::mem::transmute_copy::<unsafe extern "system" fn() -> isize, T>(&address)
+            },
+        )
+    }
+
+    // SAFETY: symbols are looked up by the exact names in the WinDivert header.
+    unsafe {
+        Ok(Api {
+            open: symbol(module, "WinDivertOpen")?,
+            recv: symbol(module, "WinDivertRecv")?,
+            send: symbol(module, "WinDivertSend")?,
+            set_param: symbol(module, "WinDivertSetParam")?,
+            shutdown: symbol(module, "WinDivertShutdown")?,
+            close: symbol(module, "WinDivertClose")?,
+        })
+    }
+}
+
+fn load_module(app_dir: &Path) -> Result<HMODULE, String> {
+    use crate::backend::proxy::windivert::DLL_FILE_NAME;
+    use std::os::windows::ffi::OsStrExt;
+
+    let candidates = [
+        app_dir.join(DLL_FILE_NAME),
+        app_dir.join("windivert").join(DLL_FILE_NAME),
+        app_dir.join("proxybridge").join(DLL_FILE_NAME),
+    ];
+    for candidate in &candidates {
+        if !candidate.is_file() {
+            continue;
+        }
+        let mut wide: Vec<u16> = candidate.as_os_str().encode_wide().collect();
+        wide.push(0);
+        // A full path plus ALTERED_SEARCH_PATH: the DLL's own dependencies
+        // (nothing but kernel32 in practice) resolve next to it.
+        match unsafe {
+            LoadLibraryExW(
+                windows::core::PCWSTR(wide.as_ptr()),
+                None,
+                LOAD_WITH_ALTERED_SEARCH_PATH,
+            )
+        } {
+            Ok(module) => return Ok(module),
+            Err(err) => {
+                log::warn!(
+                    "cannot load {}: {err}; trying the normal search order",
+                    candidate.display()
+                );
+            }
+        }
+    }
+    // Fallback: the system directory only. The default search order starts with
+    // the *current* directory, and this process runs elevated from a folder the
+    // user often controls, so a stray `WinDivert.dll` there would be executed with
+    // administrator rights.
+    unsafe {
+        LoadLibraryExW(
+            windows::core::w!("WinDivert.dll"),
+            None,
+            windows::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    }
+    .map_err(|e| {
+        format!(
+            "cannot load WinDivert.dll: {e} (looked in {}, {}, {})",
+            candidates[0].display(),
+            candidates[1].display(),
+            candidates[2].display()
+        )
+    })
+}
+
+/// Owned WinDivert handle. Dropping it shuts the capture down and waits for the
+/// in-flight `recv` to return so the handle is not closed underneath it.
+///
+/// The handle is stored as a bare integer rather than `windows::HANDLE`:
+/// `HANDLE` wraps `*mut c_void`, which is neither `Send` nor `Sync`, and the
+/// interceptor is shared across threads. WinDivert documents its handle as safe
+/// to use from concurrent `recv`/`send` calls; `WinDivertShutdown` exists
+/// precisely to break a blocked `recv` from another thread.
+struct Divert {
+    api: &'static Api,
+    handle: isize,
+    in_flight: Arc<AtomicBool>,
+    closing: Arc<AtomicBool>,
+}
+
+impl Divert {
+    fn raw(&self) -> HANDLE {
+        HANDLE(self.handle as *mut c_void)
+    }
+
+    fn open(app_dir: &Path) -> Result<Self, String> {
+        let api = load_api(app_dir)?;
+        let mut filter = Vec::with_capacity(FILTER.len() + 1);
+        filter.extend_from_slice(FILTER.as_bytes());
+        filter.push(0);
+        let handle = unsafe {
+            (api.open)(
+                filter.as_ptr(),
+                WINDIVERT_LAYER_NETWORK,
+                WINDIVERT_PRIORITY,
+                WINDIVERT_FLAG_NONE,
+            )
+        };
+        if handle.is_invalid() {
+            let code = unsafe { GetLastError() }.0 as i32;
+            return Err(describe_open_error(code));
+        }
+        // The relay forwards RDP's bulk data; the default queue is far too small
+        // and drops show up as stalled uploads, not as errors.
+        unsafe {
+            (api.set_param)(handle, WINDIVERT_PARAM_QUEUE_LENGTH, QUEUE_LENGTH);
+            (api.set_param)(handle, WINDIVERT_PARAM_QUEUE_SIZE, QUEUE_SIZE);
+        }
+        Ok(Self {
+            api,
+            handle: handle.0 as isize,
+            in_flight: Arc::new(AtomicBool::new(false)),
+            closing: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    fn recv(&self, buffer: &mut [u8], length: &mut u32, addr: &mut Address) -> bool {
+        self.in_flight.store(true, Ordering::Release);
+        let ok = (unsafe {
+            (self.api.recv)(
+                self.raw(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as u32,
+                length,
+                addr,
+            )
+        }) != 0;
+        self.in_flight.store(false, Ordering::Release);
+        ok
+    }
+
+    fn send(&self, buffer: &[u8], length: u32, addr: &Address) -> bool {
+        let mut sent = 0u32;
+        (unsafe { (self.api.send)(self.raw(), buffer.as_ptr().cast(), length, &mut sent, addr) })
+            != 0
+    }
+
+    fn shutdown(&self) {
+        self.closing.store(true, Ordering::Release);
+        // Break a blocked `recv` from this thread before the handle is closed.
+        unsafe { (self.api.shutdown)(self.raw(), WINDIVERT_SHUTDOWN_RECV) };
+        // Give the capture thread a moment to leave `recv` instead of closing a
+        // handle with a pending call, which would fault inside the DLL.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.in_flight.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl Drop for Divert {
+    fn drop(&mut self) {
+        self.shutdown();
+        unsafe { (self.api.close)(self.raw()) };
+    }
+}
+
+fn describe_open_error(code: i32) -> String {
+    match code {
+        2 => "WinDivert: cannot open the driver (WinDivert.dll/WinDivert64.sys not found next to the executable)".to_string(),
+        5 => "WinDivert: access denied (the proxy needs administrator rights to intercept packets)".to_string(),
+        577 => "WinDivert: the driver image is not signed for this machine (reboot after a driver update, or reinstall WinDivert)".to_string(),
+        1275 => "WinDivert: another copy of the driver is loaded with an incompatible version (close other WinDivert-based tools)".to_string(),
+        _ => format!("WinDivert: cannot open the capture device (error {code})"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Process resolution
+// ---------------------------------------------------------------------------
+
+struct PidCacheEntry {
+    pid: u32,
+    at: Instant,
+}
+
+/// Key of [`ProcessResolver`]'s cache: the full 4-tuple.
+///
+/// Never keyed by port, or by the local endpoint alone. Windows recycles
+/// ephemeral ports within seconds, and `(local_ip, local_port)` is exactly what a
+/// previous connection to a *different* server used — the class of mis-attribution
+/// this rewrite exists to remove.
+type OwnerKey = (IpAddr, u16, IpAddr, u16);
+
+struct ProcessResolver {
+    cache: Mutex<HashMap<OwnerKey, PidCacheEntry>>,
+    own_pid: u32,
+}
+
+impl ProcessResolver {
+    fn new() -> Self {
+        Self {
+            cache: Mutex::new(HashMap::new()),
+            // SAFETY: no arguments, always succeeds.
+            own_pid: unsafe { GetCurrentProcessId() },
+        }
+    }
+
+    fn is_self(&self, pid: u32) -> bool {
+        pid == self.own_pid
+    }
+
+    /// Resolve the process owning an outgoing local endpoint.
+    ///
+    /// Returns `None` when the kernel table has no row for it yet, which is the
+    /// normal case for the very first SYN of a connection: the socket is bound
+    /// before `connect()` but the table is refreshed lazily. The caller retries.
+    ///
+    /// A miss is never cached. Caching "no owner" would both defeat the retry
+    /// (each retry would hit the negative entry) and reintroduce the class of bug
+    /// this rewrite exists to remove: a source-port verdict from one connection
+    /// applied to another. Positive entries are cached only within a single
+    /// connection's lifetime, and [`ProcessResolver::forget`] drops them when the
+    /// flow is torn down.
+    fn resolve(
+        &self,
+        local: IpAddr,
+        local_port: u16,
+        remote: IpAddr,
+        remote_port: u16,
+    ) -> Option<u32> {
+        let key = (local, local_port, remote, remote_port);
+        {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.get(&key) {
+                if entry.at.elapsed() < PID_CACHE_TTL && entry.pid != 0 {
+                    return Some(entry.pid);
+                }
+            }
+        }
+        let pid = query_tcp_table(local, local_port, remote, remote_port)?;
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(
+            key,
+            PidCacheEntry {
+                pid,
+                at: Instant::now(),
+            },
+        );
+        Some(pid)
+    }
+
+    /// Drop a cached owner, because the connection that owned the source port is
+    /// gone and the port can be reused by a different process.
+    fn forget(&self, local: IpAddr, local_port: u16, remote: IpAddr, remote_port: u16) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.remove(&(local, local_port, remote, remote_port));
+    }
+
+    fn sweep(&self) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|_, entry| entry.at.elapsed() < PID_CACHE_TTL);
+    }
+}
+
+/// One `GetExtendedTcpTable` scan looking for the row that owns a connection.
+///
+/// Match order matters. `TCP_TABLE_OWNER_PID_ALL` returns *every* state — LISTEN
+/// sockets, `TIME_WAIT` leftovers (whose `dwOwningPid` is 0 or a stale process), a
+/// parallel connection to the same server from the same source port — and the rows
+/// are unordered. Matching on `(local_ip, local_port)` alone therefore returns
+/// whoever happens to come first in the table, and a `TIME_WAIT` hit yields pid 0,
+/// which used to make the connection silently fall through to a direct one.
+///
+/// So: require the exact 4-tuple first, ignoring states that cannot be the owner of
+/// a fresh outbound SYN. Only when no such row exists fall back to a `SYN_SENT` row
+/// on the local endpoint, which is what the kernel publishes for a connection whose
+/// remote endpoint has not been written to the table yet.
+fn query_tcp_table(
+    local: IpAddr,
+    local_port: u16,
+    remote: IpAddr,
+    remote_port: u16,
+) -> Option<u32> {
+    /// The table is queried with a size probe and then filled, and entries can be
+    /// added in between: retry a few times with slack instead of reporting "no
+    /// owner", which would make the connection fall through to a direct one.
+    const RETRIES: usize = 3;
+    /// Room for connections that appear between the probe and the fill.
+    const SLACK: u32 = 16 * 1024;
+
+    let mut size = 0u32;
+    // First call with a zero buffer to learn the required size. ERROR_INSUFFICIENT_BUFFER
+    // (122) is the expected result and is not a failure.
+    unsafe {
+        GetExtendedTcpTable(
+            None,
+            &mut size,
+            false,
+            2, // AF_INET
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
+    };
+    if size == 0 {
+        return None;
+    }
+    for _ in 0..RETRIES {
+        // `Vec<u32>`, not `Vec<u8>`: `MIB_TCPTABLE_OWNER_PID` holds `u32` fields and
+        // a byte vec is only 1-byte aligned, so casting its pointer to the table type
+        // is undefined behaviour (and faults on strict-alignment targets).
+        let words = (size as usize).div_ceil(4) + (SLACK as usize / 4);
+        let mut buffer: Vec<u32> = vec![0; words];
+        let mut capacity = (words * 4) as u32;
+        let result = unsafe {
+            GetExtendedTcpTable(
+                Some(buffer.as_mut_ptr().cast()),
+                &mut capacity,
+                false,
+                2,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        };
+        if result == ERROR_INSUFFICIENT_BUFFER.0 {
+            // The table grew between the probe and the fill: probe again.
+            size = capacity.max(size);
+            continue;
+        }
+        if result != NO_ERROR.0 {
+            return None;
+        }
+        // SAFETY: the kernel wrote a MIB_TCPTABLE_OWNER_PID into the buffer.
+        let table = unsafe { &*(buffer.as_ptr() as *const MIB_TCPTABLE_OWNER_PID) };
+        let entries = table.dwNumEntries as usize;
+        let available = (buffer.len() * 4 - std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table))
+            / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+        // Never trust `dwNumEntries` blindly: a short read would run the slice past
+        // the allocation.
+        let rows =
+            unsafe { std::slice::from_raw_parts(table.table.as_ptr(), entries.min(available)) };
+
+        let want_local_port = local_port.to_be();
+        let want_remote_port = remote_port.to_be();
+        let want_local = match local {
+            IpAddr::V4(addr) => u32::from_ne_bytes(addr.octets()),
+            IpAddr::V6(_) => return None,
+        };
+        let want_remote = match remote {
+            IpAddr::V4(addr) => u32::from_ne_bytes(addr.octets()),
+            IpAddr::V6(_) => return None,
+        };
+
+        let mut syn_sent_match = None;
+        for row in rows {
+            // dwLocalPort/dwRemotePort are network byte order in a 32-bit field.
+            if (row.dwLocalPort & 0xFFFF) as u16 != want_local_port || row.dwLocalAddr != want_local
+            {
+                continue;
+            }
+            // LISTEN has no remote endpoint (both fields zero), TIME_WAIT belongs to
+            // the previous connection, and DELETE_TCB is on its way out. None of them
+            // can own the SYN we are looking at.
+            if row.dwState == MIB_TCP_STATE_LISTEN.0 as u32
+                || row.dwState == MIB_TCP_STATE_TIME_WAIT.0 as u32
+                || row.dwState == MIB_TCP_STATE_DELETE_TCB.0 as u32
+                || row.dwOwningPid == 0
+            {
+                continue;
+            }
+            if (row.dwRemotePort & 0xFFFF) as u16 == want_remote_port
+                && row.dwRemoteAddr == want_remote
+            {
+                return Some(row.dwOwningPid);
+            }
+            if row.dwState == MIB_TCP_STATE_SYN_SENT.0 as u32 && syn_sent_match.is_none() {
+                syn_sent_match = Some(row.dwOwningPid);
+            }
+        }
+        // The remote endpoint is not in the table yet: a SYN_SENT row on the same
+        // local endpoint is the same connection, and the only alternative is denying
+        // attribution to a perfectly identifiable flow.
+        return syn_sent_match;
+    }
+    None
+}
+
+/// Executable name for a PID (`mstsc.exe`). The full path is reduced to its
+/// file name because the policy matches names, exactly like the settings UI says.
+fn process_name(pid: u32) -> Option<String> {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buffer = [0u16; 512];
+    let mut length = buffer.len() as u32;
+    let result = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            windows::core::PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        )
+    };
+    let _ = unsafe { CloseHandle(handle) };
+    if result.is_err() || length == 0 {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&buffer[..length as usize]);
+    let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+// ---------------------------------------------------------------------------
+// The interceptor
+// ---------------------------------------------------------------------------
+
+struct State {
+    /// Flows whose owner could not be resolved; retransmissions of their SYN
+    /// within `UNKNOWN_TTL` skip the lookup. Recorded only once every deferred
+    /// retry has failed.
+    unknown: Mutex<HashMap<FlowKey, Instant>>,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            unknown: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn sweep(&self) {
+        let mut unknown = self.unknown.lock().unwrap_or_else(|e| e.into_inner());
+        unknown.retain(|_, at| at.elapsed() < UNKNOWN_TTL);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct FlowKey {
+    local: IpAddr,
+    local_port: u16,
+    remote: IpAddr,
+    remote_port: u16,
+}
+
+struct Inner {
+    divert: Arc<Divert>,
+    nat: Arc<NatTable>,
+    policy: ProcessPolicy,
+    observer: Arc<dyn RelayObserver>,
+    resolver: Arc<ProcessResolver>,
+    state: State,
+    relay_port: u16,
+    socks: Option<IpAddr>,
+    /// PID of the VPN client child, when known.
+    ///
+    /// It must never be proxied. The SOCKS endpoint is normally loopback (in
+    /// which case the capture filter already skips it), but the client also
+    /// connects *directly* to the VPN gateway to build the tunnel — that
+    /// connection is outbound TCP on a non-loopback address, so a process
+    /// pattern like `*` or `zju*` would reflect it into our relay and deadlock
+    /// the tunnel. The capture filter cannot express "not this process", so the
+    /// exclusion happens here.
+    vpn_pid: Mutex<Option<u32>>,
+    dropped: AtomicU64,
+    unidentified: AtomicU64,
+    /// SYNs that reached `try_new_connection` for a 4-tuple that was already
+    /// tracked (a retransmission racing the deferred thread). Reflected anyway,
+    /// but worth counting: a large number means attribution is stalling.
+    duplicate_syn: AtomicU64,
+}
+
+pub struct WindowsInterceptor {
+    inner: Arc<Inner>,
+    stop: Arc<AtomicBool>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl WindowsInterceptor {
+    pub(super) fn start(
+        relay_port: u16,
+        socks_bind: SocketAddr,
+        app_dir: &Path,
+        policy: ProcessPolicy,
+        observer: Arc<dyn RelayObserver>,
+        nat: Arc<NatTable>,
+        vpn_pid: Option<u32>,
+    ) -> Result<Self, StartError> {
+        // Install/start the signed WinDivert kernel driver before opening a
+        // handle: on a fresh machine the service does not exist yet, and the
+        // user should not have to run an installer by hand.
+        crate::backend::proxy::windivert::ensure_windivert_driver(app_dir)
+            .map_err(StartError::Platform)?;
+        let divert = Divert::open(app_dir).map_err(StartError::Platform)?;
+
+        // The relay receives redirected connections as inbound traffic, which a
+        // Public-classified (VPN) adapter would otherwise block. Warn instead of
+        // failing: a machine with a stricter firewall policy should still get a
+        // proxy that works on the Private profile.
+        if let Err(err) = crate::backend::proxy::windivert::ensure_relay_firewall_rule(relay_port) {
+            observer.log(format!(
+                "per-process proxy: {err} (proxied connections may be blocked on VPN networks; allow this program for all profiles)"
+            ));
+        }
+
+        let inner = Arc::new(Inner {
+            divert: Arc::new(divert),
+            nat,
+            policy,
+            observer,
+            resolver: Arc::new(ProcessResolver::new()),
+            state: State::new(),
+            relay_port,
+            socks: Self::non_loopback_ip(socks_bind.ip()),
+            vpn_pid: Mutex::new(vpn_pid),
+            dropped: AtomicU64::new(0),
+            unidentified: AtomicU64::new(0),
+            duplicate_syn: AtomicU64::new(0),
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = sync_channel(DEFERRED_QUEUE);
+        let capture = spawn_capture(inner.clone(), stop.clone(), tx);
+        let deferred = spawn_deferred(inner.clone(), stop.clone(), rx);
+
+        Ok(Self {
+            inner,
+            stop,
+            threads: Mutex::new(vec![capture, deferred]),
+        })
+    }
+
+    /// The SOCKS5 endpoint, so its own traffic can be passed through even when
+    /// it is not on loopback.
+    ///
+    /// Loopback endpoints need nothing: the capture filter already excludes
+    /// loopback traffic, which is why the field is `None` for the default
+    /// `127.0.0.1:1080` listener.
+    fn non_loopback_ip(ip: IpAddr) -> Option<IpAddr> {
+        if ip.is_loopback() || ip.is_unspecified() {
+            None
+        } else {
+            Some(ip)
+        }
+    }
+}
+
+impl Interceptor for WindowsInterceptor {
+    fn kind(&self) -> &'static str {
+        "windivert"
+    }
+
+    fn describe(&self) -> String {
+        let processes = self.inner.policy.describe();
+        format!("{processes} (relay tcp/{})", self.inner.relay_port)
+    }
+
+    fn clone_handle(&self) -> Arc<dyn Sweepable> {
+        Arc::new(SweepHandle {
+            inner: self.inner.clone(),
+        })
+    }
+
+    fn set_vpn_pid(&self, pid: Option<u32>) {
+        // Not an `AtomicU32`: the field is read once per new connection from the
+        // capture thread and written once per reconnect, so a `Mutex` is simpler and
+        // cannot tear the `Option`.
+        let mut current = self.inner.vpn_pid.lock().unwrap_or_else(|e| e.into_inner());
+        *current = pid;
+    }
+
+    fn stop(&self) {
+        // Idempotent on purpose: `PerProcProxy::stop()` calls this directly and
+        // `PerProcProxy::drop()` calls it again, and an aborted start can drop the
+        // interceptor while its blocking start-up is still finishing. Re-entering
+        // would shut the WinDivert handle down twice, join already-joined threads,
+        // and run `netsh delete` twice — the second failure then shows up in the
+        // UI as a spurious warning.
+        if self.stop.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.inner.divert.shutdown();
+        let threads = std::mem::take(&mut *self.threads.lock().unwrap_or_else(|e| e.into_inner()));
+        for thread in threads {
+            let _ = thread.join();
+        }
+        // The relay is gone; leaving an inbound allow rule behind would keep a
+        // firewall hole open for every session the user never re-creates.
+        if let Err(err) = crate::backend::proxy::windivert::remove_relay_firewall_rule() {
+            log::warn!("failed to remove the relay firewall rule: {err}");
+        }
+        let unidentified = self.inner.unidentified.load(Ordering::Relaxed);
+        if unidentified > 0 {
+            self.inner.observer.log(format!(
+                "per-process proxy: {unidentified} connection(s) were not proxied because the owning executable could not be identified"
+            ));
+        }
+        // Duplicate SYNs are normal (a retransmission racing the deferred thread),
+        // so this is diagnostics only: if the count is large, attribution is
+        // stalling behind a busy kernel table.
+        let duplicates = self.inner.duplicate_syn.load(Ordering::Relaxed);
+        if duplicates > 0 {
+            log::debug!(
+                "per-process proxy: reflected {duplicates} duplicate SYN(s) for flows that were already tracked"
+            );
+        }
+    }
+}
+
+/// Stopping is not optional: the capture and deferred threads own `Arc<Inner>`,
+/// which owns the WinDivert handle. If the interceptor is dropped without
+/// `stop()` — an aborted start drops it while the blocking start-up task is still
+/// finishing, and `spawn_blocking` cannot be cancelled — those threads detach and
+/// keep the handle (and the firewall rule) open until process exit. A later
+/// session would then open a second handle that fights the zombie one.
+impl Drop for WindowsInterceptor {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct SweepHandle {
+    inner: Arc<Inner>,
+}
+
+impl Sweepable for SweepHandle {
+    fn sweep(&self) {
+        self.inner.state.sweep();
+        self.inner.resolver.sweep();
+    }
+}
+
+fn spawn_capture(
+    inner: Arc<Inner>,
+    stop: Arc<AtomicBool>,
+    pending: SyncSender<(Vec<u8>, Address)>,
+) -> JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("perproc-windivert".into())
+        .spawn(move || {
+            let mut buffer = vec![0u8; MAX_PACKET_SIZE];
+            loop {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut addr = Address {
+                    timestamp: 0,
+                    bits: 0,
+                    reserved: 0,
+                    data: [0; 64],
+                };
+                let mut length = 0u32;
+                if !inner.divert.recv(&mut buffer, &mut length, &mut addr) {
+                    if inner.divert.closing.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let code = unsafe { GetLastError() }.0 as i32;
+                    if code == ERROR_NO_DATA {
+                        continue;
+                    }
+                    inner.observer.log(format!(
+                        "per-process proxy: WinDivert receive failed (error {code}); retrying"
+                    ));
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                if length as usize > buffer.len() {
+                    continue;
+                }
+                inner.handle(&mut buffer[..length as usize], &mut addr, &pending);
+            }
+        })
+        .expect("spawn perproc-windivert")
+}
+
+fn spawn_deferred(
+    inner: Arc<Inner>,
+    stop: Arc<AtomicBool>,
+    rx: Receiver<(Vec<u8>, Address)>,
+) -> JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("perproc-windivert-deferred".into())
+        .spawn(move || {
+            while let Ok(first) = rx.recv() {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                // Work in batches, not one packet at a time. This thread serves every
+                // process on the machine, so sleeping `DEFERRED_DELAY` while holding a
+                // single packet would stall every other process's handshake behind it.
+                // Everything already queued is retried together and the backoff is
+                // paid once per round instead of once per connection.
+                let mut pending: Vec<(Vec<u8>, Address)> = vec![first];
+                while let Ok(next) = rx.try_recv() {
+                    pending.push(next);
+                    if pending.len() >= DEFERRED_BATCH {
+                        break;
+                    }
+                }
+                let mut attempts = 1;
+                loop {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // Try before sleeping: the table is usually populated by the time
+                    // the next packet arrives, and sleeping first would delay every
+                    // deferred connection by `DEFERRED_DELAY` for nothing.
+                    pending.retain_mut(|(packet, addr)| !inner.try_new_connection(packet, addr));
+                    if pending.is_empty() || attempts >= DEFERRED_RETRIES {
+                        break;
+                    }
+                    attempts += 1;
+                    std::thread::sleep(DEFERRED_DELAY);
+                }
+                // Out of retries: remember the flow as unattributable for a couple of
+                // seconds so a retransmitted SYN does not cost a `GetExtendedTcpTable`
+                // syscall each time, then forward it unchanged so the application
+                // connects directly (or fails visibly) instead of hanging.
+                for (packet, addr) in pending {
+                    if let Some(info) = packet::parse(&packet) {
+                        inner
+                            .state
+                            .unknown
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(
+                                FlowKey {
+                                    local: info.source,
+                                    local_port: info.source_port,
+                                    remote: info.destination,
+                                    remote_port: info.destination_port,
+                                },
+                                Instant::now(),
+                            );
+                    }
+                    inner.divert.send(&packet, packet.len() as u32, &addr);
+                }
+            }
+        })
+        .expect("spawn perproc-windivert-deferred")
+}
+
+impl Inner {
+    /// Whether a PID must never be proxied.
+    ///
+    /// Two processes have to be excluded:
+    /// - this process, because the relay's own upstream sockets to the SOCKS
+    ///   listener are ordinary outbound connections and would be re-captured;
+    /// - the VPN client child, because it connects to the gateway to build the
+    ///   tunnel. That connection is outbound TCP to a non-loopback address, so a
+    ///   broad pattern (`*`, `zju*`) would reflect it into our relay and deadlock
+    ///   the tunnel — the process list cannot be trusted to exclude it, since the
+    ///   user may well want to proxy everything else.
+    fn is_excluded_pid(&self, pid: u32) -> bool {
+        if self.resolver.is_self(pid) {
+            return true;
+        }
+        let vpn = self.vpn_pid.lock().unwrap_or_else(|e| e.into_inner());
+        *vpn == Some(pid)
+    }
+
+    fn handle(
+        &self,
+        packet: &mut [u8],
+        addr: &mut Address,
+        pending: &SyncSender<(Vec<u8>, Address)>,
+    ) {
+        let Some(info) = packet::parse(packet) else {
+            // Fragments and unknown header chains: forward untouched rather than
+            // drop, and count them.
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            self.divert.send(packet, packet.len() as u32, addr);
+            return;
+        };
+
+        // 1) Relay -> application. The relay's reply packet has the relay port as
+        //    its source port; un-swap and restore the application's destination
+        //    port.
+        if info.source_port == self.relay_port {
+            let key = NatKey {
+                local: info.source,
+                remote: info.destination,
+                client_port: info.destination_port,
+            };
+            if let Some(entry) = self.nat.get(&key) {
+                packet::swap_addresses(packet, &info);
+                packet::set_source_port(packet, &info, entry.target.port);
+                packet::update_checksums(packet, &info);
+                addr.set_outbound(false);
+                addr.set_checksums_valid(info.is_v6);
+                self.divert.send(packet, packet.len() as u32, addr);
+            } else {
+                self.divert.send(packet, packet.len() as u32, addr);
+            }
+            return;
+        }
+
+        let is_new = info.is_new_connection();
+        let key = NatKey {
+            local: info.source,
+            remote: info.destination,
+            client_port: info.source_port,
+        };
+
+        // 2) Follow-up packets of a flow we already redirected.
+        //
+        // A fresh SYN on the same key is a *new* connection, whether or not it
+        // targets the same port: the application got a new socket on a recycled
+        // ephemeral port. The old entry must go, or a flow that was proxied keeps
+        // a stale row that would mis-route the new connection.
+        if let Some(entry) = self.nat.get(&key) {
+            if is_new {
+                if entry.is_accepted()
+                    || entry.is_closed()
+                    || entry.target.port != info.destination_port
+                {
+                    // Recycled port: forget the old verdict and the cached owner,
+                    // then decide from scratch.
+                    self.nat.remove_if_same(&entry);
+                    self.resolver.forget(
+                        info.source,
+                        info.source_port,
+                        info.destination,
+                        info.destination_port,
+                    );
+                } else {
+                    // Retransmission of a SYN we already reflected and that the
+                    // relay has not accepted yet: reflect it again.
+                    self.reflect(packet, &info, addr);
+                    return;
+                }
+            } else if entry.target.port == info.destination_port {
+                // Same-flow traffic, including the trailing ACK/FIN/RST of a flow
+                // the relay has already closed. A closed entry must still be
+                // reflected: forwarding it to the real destination would leak
+                // packets to the public network and leave the relay's socket stuck
+                // in FIN_WAIT_1/LAST_ACK, waiting for a peer that never answers.
+                self.reflect(packet, &info, addr);
+                return;
+            }
+        }
+
+        // 3) Never touch the proxy's own traffic. Loopback is already excluded
+        //    by the filter; this catches a non-loopback SOCKS endpoint.
+        if let Some(socks) = self.socks {
+            if info.destination == socks {
+                self.divert.send(packet, packet.len() as u32, addr);
+                return;
+            }
+        }
+
+        if !is_new {
+            // A connection opened before interception started (or across a
+            // restart) cannot be attributed retroactively; let it run.
+            self.divert.send(packet, packet.len() as u32, addr);
+            return;
+        }
+
+        // 4) Fresh SYN: decide now, or hand it to the deferred thread.
+        // Drop any cached owner first: this is a brand-new connection, and Windows
+        // hands out ephemeral ports from a narrow range, so the previous holder of
+        // this port may well have been another process. One syscall per connection
+        // is cheap; attributing a connection to the wrong process is not. (A SYN
+        // retransmission of an already-reflected flow never gets here — step 2
+        // handles it — so this costs one lookup per connection, not per packet.)
+        //
+        // The query runs inline here, not on the deferred thread: that thread is a
+        // single thread serving *every* process on the machine, so pushing the
+        // first lookup to it would serialise all TCP handshakes behind one another.
+        // The deferred path exists only for the case where the kernel table is not
+        // populated yet, which is rare for a SYN that has already left the socket.
+        self.resolver.forget(
+            info.source,
+            info.source_port,
+            info.destination,
+            info.destination_port,
+        );
+        if self.try_new_connection(packet, addr) {
+            return;
+        }
+        match pending.try_send((packet.to_vec(), *addr)) {
+            Ok(()) => {}
+            Err(TrySendError::Full((packet, addr)))
+            | Err(TrySendError::Disconnected((packet, addr))) => {
+                // Under SYN pressure there is no queue slot. Try once inline, and
+                // if the owner still cannot be identified forward the packet
+                // unchanged: dropping it here would stall the application until a
+                // retransmission, and the retransmission would be handled by the
+                // same overloaded path.
+                let mut packet = packet;
+                let mut addr = addr;
+                if !self.try_new_connection(&mut packet, &mut addr) {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                    self.divert.send(&packet, packet.len() as u32, &addr);
+                }
+            }
+        }
+    }
+
+    /// Resolve the owner of an outbound SYN and redirect it if the process list
+    /// matches. Returns `false` when the owner is not known yet (retry later).
+    fn try_new_connection(&self, packet: &mut [u8], addr: &mut Address) -> bool {
+        let Some(info) = packet::parse(packet) else {
+            return true;
+        };
+        let flow = FlowKey {
+            local: info.source,
+            local_port: info.source_port,
+            remote: info.destination,
+            remote_port: info.destination_port,
+        };
+        // A SYN we already gave up on (all deferred retries failed) is forwarded
+        // unchanged. This is only ever recorded after the retries are exhausted:
+        // recording it earlier would make the very first retry skip the lookup
+        // and silently fall through to a direct connection.
+        {
+            let unknown = self.state.unknown.lock().unwrap_or_else(|e| e.into_inner());
+            if unknown
+                .get(&flow)
+                .is_some_and(|at| at.elapsed() < UNKNOWN_TTL)
+            {
+                self.divert.send(packet, packet.len() as u32, addr);
+                return true;
+            }
+        }
+        let Some(pid) = self.resolver.resolve(
+            info.source,
+            info.source_port,
+            info.destination,
+            info.destination_port,
+        ) else {
+            return false;
+        };
+        if self.is_excluded_pid(pid) {
+            // Our own relay's upstream connection, or the VPN client building its
+            // tunnel: always direct.
+            self.divert.send(packet, packet.len() as u32, addr);
+            return true;
+        }
+        let Some(name) = process_name(pid) else {
+            self.unidentified.fetch_add(1, Ordering::Relaxed);
+            self.divert.send(packet, packet.len() as u32, addr);
+            return true;
+        };
+        if !self.policy.matches(&name) {
+            self.divert.send(packet, packet.len() as u32, addr);
+            return true;
+        }
+        // Name fallback for the VPN client. The pid exclusion above is exact, but it
+        // only becomes known after the child is spawned, and the client starts
+        // dialling the gateway immediately — a `*` pattern would reflect that dial
+        // into our relay and deadlock the tunnel before `set_vpn_pid` catches up.
+        if super::is_vpn_client(&name) {
+            self.divert.send(packet, packet.len() as u32, addr);
+            return true;
+        }
+
+        let entry = Arc::new(NatEntry::new(
+            NatKey {
+                local: info.source,
+                remote: info.destination,
+                client_port: info.source_port,
+            },
+            Target::new(info.destination, info.destination_port),
+            Route::Proxy,
+            Some(name),
+        ));
+        // Never replace a live entry: this path also runs on the deferred thread,
+        // which may be holding a copy of a SYN that the inline path has already
+        // reflected *and* that the relay has already accepted. Overwriting the
+        // accepted entry with a `PENDING` one would hand the live connection's NAT
+        // mapping to an entry nothing will ever accept, so it would be swept away
+        // after `PENDING_TIMEOUT` and the connection would die mid-transfer.
+        // Reflecting the duplicate anyway is harmless: the client's stack ignores a
+        // second SYN-ACK for a socket it has already established.
+        let outcome = self.nat.insert_if_absent(entry);
+        if outcome == InsertOutcome::AlreadyTracked {
+            self.duplicate_syn.fetch_add(1, Ordering::Relaxed);
+        }
+        self.reflect(packet, &info, addr);
+        true
+    }
+
+    /// Outbound `L:sp -> R:dp` becomes inbound `R:sp -> L:relay`.
+    fn reflect(&self, packet: &mut [u8], info: &PacketInfo, addr: &mut Address) {
+        packet::swap_addresses(packet, info);
+        packet::set_destination_port(packet, info, self.relay_port);
+        packet::update_checksums(packet, info);
+        addr.set_outbound(false);
+        // Deliberately *not* marked as an impostor: the packet is now inbound, and
+        // the `outbound` filter can never pick it up again. Marking it would only
+        // make the driver decrement the TTL, and drop the packet outright when the
+        // application set TTL=1.
+        addr.set_checksums_valid(info.is_v6);
+        self.divert.send(packet, packet.len() as u32, addr);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn address_flags_round_trip() {
+        let mut addr = Address {
+            timestamp: 0,
+            bits: 0,
+            reserved: 0,
+            data: [0; 64],
+        };
+        assert!(!addr.is_outbound());
+        addr.set_outbound(true);
+        assert!(addr.is_outbound());
+        assert!(!addr.is_loopback());
+        // The reflected packet is reinjected as inbound with recomputed checksums;
+        // it must never be marked impostor, because the driver would then decrement
+        // the TTL and drop an incoming TTL=1 packet.
+        addr.set_checksums_valid(false);
+        assert!(addr.bits & (1 << BIT_IP_CHECKSUM) != 0);
+        assert!(addr.bits & (1 << BIT_TCP_CHECKSUM) != 0);
+        assert!(addr.bits & (1 << BIT_IMPOSTOR) == 0);
+        addr.set_outbound(false);
+        assert!(!addr.is_outbound());
+    }
+
+    #[test]
+    fn flow_key_distinguishes_ports_and_addresses() {
+        let a = FlowKey {
+            local: "127.0.0.1".parse().unwrap(),
+            local_port: 1000,
+            remote: "10.0.0.1".parse().unwrap(),
+            remote_port: 3389,
+        };
+        let b = FlowKey {
+            local_port: 1001,
+            ..a
+        };
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn open_error_messages_name_the_actual_cause() {
+        assert!(describe_open_error(5).contains("administrator"));
+        assert!(describe_open_error(2).contains("WinDivert64.sys"));
+        assert!(describe_open_error(9999).contains("9999"));
+    }
+
+    #[test]
+    fn loopback_socks_endpoint_is_excluded_by_the_filter() {
+        assert!(FILTER.contains("!loopback"));
+        assert!(FILTER.contains("outbound"));
+        assert!(FILTER.contains("tcp"));
+    }
+}

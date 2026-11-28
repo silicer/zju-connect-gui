@@ -1,3 +1,11 @@
+# The toolchain CI builds and tests with.
+#
+# This is the exact version, not `stable`: `Cargo.toml` sets
+# `rust-version = "1.95"`, and a floating channel silently moves the compiler
+# under the project — a new stable release can start emitting new lints, which
+# `clippy -D warnings` turns into a red build for a change that did not touch
+# the code. Keep this file and `rust-version` in sync; the eBPF object is built
+# separately with a pinned nightly (see `.github/workflows/build-packages.yml`).
 [toolchain]
-channel = "stable"
+channel = "1.95.0"
 components = ["rustfmt", "clippy"]

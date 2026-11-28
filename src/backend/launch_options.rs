@@ -14,10 +14,10 @@ pub const DEFAULT_EIP_AUTO_OPEN: bool = true;
 
 pub const SUPPORTED_PROTOCOLS: &[&str] = &["atrust", "easyconnect"];
 
-/// Initial ProxyBridge process-list default: one RDP client per desktop OS.
+/// Initial per-process proxy list: one RDP client per desktop OS.
 /// Windows uses the built-in Remote Desktop client; Linux uses the FreeRDP
 /// client (`xfreerdp`). Other platforms have no bundled default.
-pub fn default_proxybridge_processes() -> Vec<String> {
+pub fn default_process_proxy_processes() -> Vec<String> {
     #[cfg(target_os = "windows")]
     {
         vec!["mstsc.exe".into()]
@@ -51,12 +51,17 @@ pub struct LaunchOptions {
     pub eip_browser_args: Vec<String>,
     pub tun_mode: bool,
     pub debug_dump: bool,
-    #[serde(default)]
-    pub proxybridge_enabled: bool,
-    #[serde(default)]
-    pub proxybridge_processes: Vec<String>,
-    #[serde(default)]
-    pub proxybridge_path: Option<String>,
+    // The JSON keys keep their original spelling (`proxybridgeEnabled` and
+    // friends) so an existing `gui_settings.json` is still readable. Only the
+    // Rust names changed: the implementation is no longer ProxyBridge.
+    #[serde(default, rename = "proxybridgeEnabled")]
+    pub process_proxy_enabled: bool,
+    #[serde(default, rename = "proxybridgeProcesses")]
+    pub process_proxy_processes: Vec<String>,
+    /// Path to a ProxyBridge library, from older settings files. Ignored: kept so
+    /// an old settings file still deserializes instead of being rejected.
+    #[serde(default, rename = "proxybridgePath", skip_serializing)]
+    pub process_proxy_legacy_path: Option<String>,
 }
 
 #[derive(Debug, Error, PartialEq, Eq, Clone)]
@@ -97,11 +102,10 @@ pub fn normalize_launch_options(mut options: LaunchOptions) -> LaunchOptions {
     options.client_data_file = options.client_data_file.trim().to_string();
     options.eip_browser_program = options.eip_browser_program.trim().to_string();
     options.eip_browser_args = normalize_string_list(options.eip_browser_args);
-    options.proxybridge_processes = normalize_string_list(options.proxybridge_processes);
-    options.proxybridge_path = options
-        .proxybridge_path
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty());
+    options.process_proxy_processes = normalize_string_list(options.process_proxy_processes);
+    // The legacy path is not used any more; normalizing it to `None` keeps a
+    // stale value from an old settings file from being written back out.
+    options.process_proxy_legacy_path = None;
 
     if options.protocol.is_empty() {
         options.protocol = DEFAULT_PROTOCOL.to_string();

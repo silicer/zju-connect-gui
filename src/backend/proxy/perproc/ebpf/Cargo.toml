@@ -1,0 +1,26 @@
+[package]
+name = "zju-perproc-ebpf"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "eBPF programs for per-process proxying (Linux). Built by the main crate's build.rs."
+
+# A member of the main crate's workspace (see the root `Cargo.toml`): cargo only
+# accepts `--features` for workspace members, and `aya-build` always passes it.
+# The crate is still built *separately*, by `cargo build --target
+# bpfel-unknown-none -Z build-std=core` from the main crate's `build.rs`.
+
+[[bin]]
+name = "zju-perproc-ebpf"
+path = "src/main.rs"
+test = false
+bench = false
+doc = false
+
+[dependencies]
+aya-ebpf = { version = "0.2.1", default-features = false }
+
+# No `[profile.*]` here: cargo ignores profiles from non-root packages, and a
+# warning about it on every build is noise. The workspace root's release profile
+# (opt-level inherited from `[build]`-less default = 3 with `lto = false`) is what
+# the eBPF object is built with; it is small either way.

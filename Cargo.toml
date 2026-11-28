@@ -7,6 +7,16 @@ description = "Native desktop GUI for zju-connect"
 license = "MIT"
 publish = false
 
+# The eBPF crate is a member so that cargo accepts `--features` for it;
+# `aya-build` (called from `build.rs`) always passes that flag, and cargo
+# rejects it for packages outside the workspace. It is never built for the host:
+# cargo only builds the *current* package unless `--workspace` is given, and the
+# eBPF artifacts come from the separate `cargo build --target bpfel-unknown-none`
+# invocation that `build.rs` makes.
+[workspace]
+members = ["src/backend/proxy/perproc/ebpf"]
+default-members = ["."]
+
 [dependencies]
 axum = { version = "0.8", features = ["json"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
@@ -18,15 +28,20 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io
 log = "0.4"
 env_logger = { version = "0.11", default-features = false }
 base64 = "0.22"
-libloading = "0.8"
 rand = "0.8"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+socket2 = "0.6"
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 tray-icon = "0.19"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.3", features = ["blocking"] }
+# Per-process proxying on Linux runs three tiny eBPF programs (cgroup/connect4,
+# cgroup/connect6, sockops) that rewrite the SOCKADDR handed to connect() to
+# point at our loopback relay. 0.14 is the newest aya that builds with the
+# pinned stable toolchain; 0.15+ requires rustc 1.98 and edition 2024.
+aya = "0.14"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.29", default-features = false, features = ["signal"] }
@@ -35,11 +50,15 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_NetworkManagement_IpHelper",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_Services",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
@@ -51,6 +70,12 @@ tokio = { version = "1", features = ["test-util", "macros", "rt"] }
 
 [build-dependencies]
 embed-resource = "2"
+
+# Builds the eBPF object for the Linux per-process proxy. Target-gated so the
+# Windows/macOS builds neither download it nor need rustup. 0.2.1 requires
+# rustc 1.98; 0.2.0 is the last one that works with our pinned 1.95.
+[target.'cfg(target_os = "linux")'.build-dependencies]
+aya-build = "=0.2.0"
 
 
 

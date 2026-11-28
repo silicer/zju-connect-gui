@@ -36,8 +36,11 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        # Reads `rust-toolchain.toml` (pinned to 1.95.0) and only adds the
+        # cross target; `@stable` would silently float the compiler.
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.95.0"
           targets: ${{ matrix.target }}
 
       - name: Cache cargo
@@ -45,39 +48,55 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      # ── ProxyBridge: bundle the core library (no CLI needed; the app
-      #    loads `libproxybridge.so` in-process). x86_64 from release,
-      #    arm64 compiled from source. ──
-      - name: Install ProxyBridge build deps (Linux arm64)
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
+      # ── eBPF backend (Linux): the per-process proxy embeds a small
+      #    `bpfel-unknown-none` object that build.rs compiles with aya-build.
+      #    That needs a nightly toolchain with rust-src (for `-Z build-std=core`)
+      #    plus `bpf-linker` on PATH. Both are build-time only; the shipped
+      #    binary needs neither. ──
+      - name: Install eBPF build toolchain (Linux)
+        env:
+          # Pinned, not floating. `aya-ebpf` compiles against the BPF target that
+          # ships with the *nightly* compiler (`-Z build-std=core`) and `bpf-linker`
+          # links against the VM layout of that same compiler, so an unannounced
+          # nightly bump turns a release build red for reasons unrelated to the
+          # change being released. Bump both together.
+          EBPF_NIGHTLY: nightly-2026-11-25
+          BPF_LINKER_VERSION: v0.13.0
+          # SHA-256 of bpf-linker-${ARCH}-unknown-linux-musl.tar.zst, from the
+          # release's asset digest. A 27 MB prebuilt static binary downloaded over
+          # the network and then executed as part of the build is exactly the kind
+          # of artifact that should not be trusted implicitly.
+          BPF_LINKER_SHA256_X86_64: 0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410
+          BPF_LINKER_SHA256_AARCH64: 248e25f5c6a7242b054bd8f705470abb7a5a79b2b7c07df347c5d7049b783452
         run: |
-          sudo apt-get update -y
-          sudo apt-get install -y libnetfilter-queue-dev libnfnetlink-dev
-
-      - name: Download ProxyBridge (Linux x86_64)
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: |
-          mkdir -p target/proxybridge-dist
-          curl -fsSL -o /tmp/pb-linux.tar.gz \
-            https://github.com/InterceptSuite/ProxyBridge/releases/download/v3.2.0/ProxyBridge-Linux-v3.2.0.tar.gz
-          tar -xzf /tmp/pb-linux.tar.gz -C target/proxybridge-dist
-          # Keep only the shared library; discard CLI, GUI and setup script
-          rm -f target/proxybridge-dist/ProxyBridge target/proxybridge-dist/ProxyBridgeGUI target/proxybridge-dist/setup.sh
-          ls -la target/proxybridge-dist/
-
-      - name: Compile ProxyBridge from source (Linux arm64)
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: |
-          PB_TAG=v3.2.0
-          PB_COMMIT=7dd955f8e726cd113146984858ba11bf7202bff9
-          git clone --depth 1 --branch $PB_TAG https://github.com/InterceptSuite/ProxyBridge.git /tmp/pb-src
-          cd /tmp/pb-src/Linux
-          bash build.sh
-          mkdir -p $GITHUB_WORKSPACE/target/proxybridge-dist
-          cp output/libproxybridge.so $GITHUB_WORKSPACE/target/proxybridge-dist/
-          ls -la $GITHUB_WORKSPACE/target/proxybridge-dist/
+          rustup toolchain install "$EBPF_NIGHTLY" --profile minimal --component rust-src
+          # bpf-linker is a *host* tool, not a target tool: pick it by the runner's
+          # architecture, or a cross-build would download a binary the runner cannot
+          # execute ("Exec format error").
+          ARCH=$(uname -m)
+          case "$ARCH" in
+            x86_64)  EXPECTED="$BPF_LINKER_SHA256_X86_64" ;;
+            aarch64) EXPECTED="$BPF_LINKER_SHA256_AARCH64" ;;
+            *) echo "::error::no pinned bpf-linker checksum for $ARCH"; exit 1 ;;
+          esac
+          ASSET="bpf-linker-${ARCH}-unknown-linux-musl.tar.zst"
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o /tmp/bpf-linker.tar.zst \
+            "https://github.com/aya-rs/bpf-linker/releases/download/${BPF_LINKER_VERSION}/${ASSET}"
+          echo "${EXPECTED}  /tmp/bpf-linker.tar.zst" | sha256sum -c -
+          tar -xf /tmp/bpf-linker.tar.zst -C "$HOME/.local/bin"
+          chmod +x "$HOME/.local/bin/bpf-linker"
+          echo "bpf-linker: $("$HOME/.local/bin/bpf-linker" --version)"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: cargo build --release
+        # REQUIRE_EBPF makes a missing eBPF object a hard error: without it the
+        # build.rs fallback would happily ship a Linux package whose per-process
+        # proxy silently does nothing. EBPF_TOOLCHAIN points build.rs at the pinned
+        # nightly instead of whatever `nightly` currently resolves to.
+        env:
+          ZJU_PERPROC_REQUIRE_EBPF: "1"
+          ZJU_PERPROC_EBPF_TOOLCHAIN: nightly-2026-11-25
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: Package tarball
@@ -85,15 +104,6 @@ jobs:
           ARCH=${{ matrix.target == 'x86_64-unknown-linux-gnu' && 'x86_64' || 'arm64' }}
           mkdir dist
           cp target/${{ matrix.target }}/release/${{ env.APP_NAME }} dist/
-
-          # Bundle the ProxyBridge shared library when available
-          if [ -f target/proxybridge-dist/libproxybridge.so ]; then
-            mkdir -p dist/proxybridge
-            cp target/proxybridge-dist/libproxybridge.so dist/proxybridge/
-            echo "ProxyBridge bundled for Linux ${ARCH}"
-          else
-            echo "ProxyBridge not bundled for Linux ${ARCH}"
-          fi
 
           tar -czf ${{ env.APP_NAME }}-linux-${ARCH}.tar.gz -C dist .
           ls -lh ${{ env.APP_NAME }}-linux-${ARCH}.tar.gz
@@ -123,8 +133,11 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        # Reads `rust-toolchain.toml` (pinned to 1.95.0) and only adds the
+        # cross target; `@stable` would silently float the compiler.
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.95.0"
           targets: ${{ matrix.target }}
 
       - name: Cache cargo
@@ -132,29 +145,36 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      # ── ProxyBridge: bundle core lib + WinDivert driver (x86_64 only) ──
-      # The app loads ProxyBridgeCore.dll from the bundled proxybridge/ dir
-      # and auto-installs the signed WinDivert64.sys driver as a kernel
-      # service when missing, so users never run an installer by hand.
-      # All three files sit at the top level of the NSIS setup archive.
-      # ARM64 is not bundled: no ARM64 WinDivert driver exists and the x64
-      # core DLL cannot load in an arm64 process.
-      - name: Install 7-Zip (x86_64 only)
-        if: matrix.target == 'x86_64-pc-windows-msvc'
-        run: choco install 7zip -y --no-progress
-
-      - name: Download ProxyBridge (Windows x86_64)
+      # ── WinDivert driver (x86_64 only) ──
+      # The per-process proxy captures packets with WinDivert and auto-installs
+      # the signed WinDivert64.sys driver as a kernel service when missing, so
+      # users never run an installer by hand. Upstream is dual-licensed
+      # LGPLv3/GPLv2; the zip holds x64/WinDivert.dll + x64/WinDivert64.sys.
+      # ARM64 is not bundled: upstream ships no ARM64 driver and the app's
+      # packet layer is compile-gated to x86_64.
+      - name: Download WinDivert (Windows x86_64)
         if: matrix.target == 'x86_64-pc-windows-msvc'
         shell: pwsh
+        env:
+          # Pinned release + SHA-256. This zip carries a *kernel driver* that the
+          # app installs into System32\drivers as a service, so an unverified
+          # download is a much bigger deal than a normal build dependency: a
+          # swapped artifact would be signed-loadable only if signed, but nothing
+          # here should depend on that.
+          WINDIVERT_VERSION: v2.2.2
+          WINDIVERT_SHA256: 63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15
         run: |
-          New-Item -ItemType Directory -Force -Path target\proxybridge-dist
-          $url = "https://github.com/InterceptSuite/ProxyBridge/releases/download/v4.0.0/ProxyBridge-Setup-4.0.0.exe"
-          $tempExe = "$env:TEMP\pb-setup.exe"
-          Invoke-WebRequest -Uri $url -OutFile $tempExe
-          7z x $tempExe "-otarget\proxybridge-dist" -y | Out-Null
-          # Keep only core library + WinDivert driver/dll; drop GUI/CLI/Skia
-          Get-ChildItem target\proxybridge-dist | Where-Object { $_.Name -notin @('ProxyBridgeCore.dll','WinDivert.dll','WinDivert64.sys') } | Remove-Item -Recurse -Force
-          Get-ChildItem target\proxybridge-dist
+          New-Item -ItemType Directory -Force -Path target\windivert-dist
+          $zip = "$env:TEMP\windivert.zip"
+          Invoke-WebRequest -Uri "https://github.com/basil00/WinDivert/releases/download/$env:WINDIVERT_VERSION/WinDivert-2.2.2-A.zip" -OutFile $zip
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLower()
+          if ($actual -ne $env:WINDIVERT_SHA256) {
+            throw "WinDivert archive checksum mismatch: got $actual, expected $env:WINDIVERT_SHA256"
+          }
+          Expand-Archive -Path $zip -DestinationPath "$env:TEMP\windivert" -Force
+          Copy-Item "$env:TEMP\windivert\x64\WinDivert.dll" target\windivert-dist\
+          Copy-Item "$env:TEMP\windivert\x64\WinDivert64.sys" target\windivert-dist\
+          Get-ChildItem target\windivert-dist
 
       - name: cargo build --release
         run: cargo build --release --target ${{ matrix.target }}
@@ -166,13 +186,13 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist
           Copy-Item target\${{ matrix.target }}\release\${{ env.APP_NAME }}.exe dist\
 
-          # Bundle ProxyBridge when available (x86_64 only)
-          if (Test-Path target\proxybridge-dist\ProxyBridgeCore.dll) {
-            New-Item -ItemType Directory -Force -Path dist\proxybridge
-            Copy-Item target\proxybridge-dist\* dist\proxybridge\
-            Write-Host "ProxyBridge bundled for Windows ${ARCH}"
+          # Bundle the WinDivert driver when available (x86_64 only)
+          if (Test-Path target\windivert-dist\WinDivert64.sys) {
+            New-Item -ItemType Directory -Force -Path dist\windivert
+            Copy-Item target\windivert-dist\* dist\windivert\
+            Write-Host "WinDivert bundled for Windows ${ARCH}"
           } else {
-            Write-Host "ProxyBridge not bundled for Windows ${ARCH}"
+            Write-Host "WinDivert not bundled for Windows ${ARCH}"
           }
 
           # Create zip
@@ -196,15 +216,16 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.95.0"
           targets: aarch64-apple-darwin
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
-      # macOS: ProxyBridge integration is not supported (upstream ships no
-      # reusable library/CLI for macOS) and is compiled out of the app.
+      # macOS: the per-process proxy has no supported intercept mechanism here
+      # (no WinDivert, no cgroup/eBPF connect hook) and is compiled out.
 
       - name: cargo build --release
         run: cargo build --release --target aarch64-apple-darwin

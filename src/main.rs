@@ -168,17 +168,19 @@ async fn async_main(relaunch: ElevatedRelaunchArgs) -> Result<(), Box<dyn std::e
                     "提权失败：系统未授予管理员权限。请启用 UAC 或以管理员身份运行本程序。"
                         .to_string(),
                 ));
-                // Don't attempt TUN mode or ProxyBridge if we're not elevated —
-                // they will just fail. Disable both before retrying.
+                // Don't attempt TUN mode or per-process proxying if we're not
+                // elevated — they will just fail. Disable both before retrying.
                 let mut options = settings.load().unwrap_or_else(|err| {
                     log::warn!("settings load failed: {err}; using defaults");
                     default_launch_options()
                 });
-                let needs_elev = options.tun_mode || proxy::proxybridge::is_active(&options);
+                let needs_elev = options.tun_mode || proxy::perproc::is_active(&options);
                 if needs_elev {
-                    log::warn!("disabling TUN mode / ProxyBridge because process is not elevated");
+                    log::warn!(
+                        "disabling TUN mode / per-process proxying because process is not elevated"
+                    );
                     options.tun_mode = false;
-                    options.proxybridge_enabled = false;
+                    options.process_proxy_enabled = false;
                 }
                 if let Err(err) = manager.start(options) {
                     log::error!("resume connect failed: {err}");

@@ -1,11 +1,11 @@
 //! WinDivert kernel driver management (Windows only).
 //!
-//! ProxyBridge intercepts traffic through the WinDivert kernel driver. The
-//! driver ships inside the official ProxyBridge installer, and we also ship a
-//! copy under `proxybridge/` in our own package — so users never have to run
-//! an installer by hand. The bundled driver is EV + WHQL signed (verified),
-//! so a plain `CreateService` + `StartService` works on stock x64 Windows
-//! without test mode or disabled signature enforcement.
+//! The per-process proxy intercepts traffic through the WinDivert kernel
+//! driver. Upstream publishes the driver as `WinDivert64.sys` + `WinDivert.dll`;
+//! we ship both under `windivert/` in our own package so users never have to run
+//! an installer by hand. The bundled driver is EV + WHQL signed (verified), so a
+//! plain `CreateService` + `StartService` works on stock x64 Windows without test
+//! mode or disabled signature enforcement.
 //!
 //! On non-Windows platforms this module is a no-op stub.
 
@@ -36,18 +36,25 @@ const DRIVER_FILE_NAME: &str = "WinDivert64.sys";
 const DRIVER_INSTALL_DIR: &str = r"C:\Windows\System32\drivers";
 
 #[cfg(target_os = "windows")]
-const DLL_FILE_NAME: &str = "WinDivert.dll";
+pub(crate) const DLL_FILE_NAME: &str = "WinDivert.dll";
+
+/// Fixed name for the relay's inbound firewall rule.
+///
+/// Deliberately independent of the relay port: the kernel picks a fresh ephemeral
+/// port every session, so a port-derived name would accumulate one permanent
+/// inbound rule per VPN connection.
+#[cfg(target_os = "windows")]
+const RELAY_FIREWALL_RULE: &str = "zju-connect-gui per-process relay";
 
 /// Ensure the WinDivert kernel driver service exists and is running.
 ///
 /// Resolution order:
 /// 1. Service already installed and running → `Ok`.
 /// 2. Service installed but stopped → start it and wait for RUNNING.
-/// 3. Not installed → copy the bundled driver (`<app_dir>/proxybridge/`)
-///    into `System32\drivers`, register a kernel service, start it. The
-///    user-mode `WinDivert.dll` is copied next to our own exe so that
-///    `ProxyBridgeCore.dll` can resolve it when loaded from the bundled
-///    `proxybridge/` directory (the loader searches the exe directory first).
+/// 3. Not installed → copy the bundled driver (`<app_dir>/windivert/`) into
+///    `System32\drivers`, register a kernel service, start it. The user-mode
+///    `WinDivert.dll` is copied next to our own exe so that the process-wide
+///    loader finds it without depending on the current directory.
 ///
 /// Fails with a descriptive error when the driver is missing and cannot be
 /// obtained, or the service cannot be manipulated (e.g. not elevated).
@@ -60,6 +67,16 @@ pub fn ensure_windivert_driver(app_dir: &Path) -> Result<(), String> {
     result
 }
 
+/// Directories that may hold the bundled driver, in order of preference.
+///
+/// `proxybridge/` is the directory older packages used; it is still accepted so
+/// an updated build keeps working over an in-place upgrade without the user
+/// re-installing the driver by hand.
+#[cfg(target_os = "windows")]
+fn bundled_dirs(app_dir: &Path) -> [std::path::PathBuf; 2] {
+    [app_dir.join("windivert"), app_dir.join("proxybridge")]
+}
+
 #[cfg(target_os = "windows")]
 fn ensure_impl(scm: SC_HANDLE, app_dir: &Path) -> Result<(), String> {
     let access = SERVICE_QUERY_STATUS | SERVICE_START;
@@ -67,31 +84,64 @@ fn ensure_impl(scm: SC_HANDLE, app_dir: &Path) -> Result<(), String> {
         Ok(service) => {
             let result = start_service_and_wait(service);
             let _ = unsafe { CloseServiceHandle(service) };
+            // The driver may have been installed by a different WinDivert-based
+            // tool (Proxiflyre/Proxifier users routinely have one). The service is
+            // then already running, but the user-mode DLL we need is not next to
+            // our binary, so copy it before the caller tries to load it.
+            if result.is_ok() {
+                install_user_dll(app_dir);
+            }
             result
         }
         Err(_) => install_driver(scm, app_dir),
     }
 }
 
+/// Copy the bundled `WinDivert.dll` next to our executable.
+///
+/// Only the driver lives in `System32\drivers`; the user-mode DLL is what our
+/// process loads, and the loader does not look inside `<app_dir>/windivert`. This
+/// is best effort: when the copy fails the loader still has `PATH` and the
+/// `windivert/` directory to fall back on (see `windows::load_module`).
+#[cfg(target_os = "windows")]
+fn install_user_dll(app_dir: &Path) {
+    if app_dir.join(DLL_FILE_NAME).is_file() {
+        return;
+    }
+    let Some(src) = bundled_dirs(app_dir)
+        .into_iter()
+        .map(|dir| dir.join(DLL_FILE_NAME))
+        .find(|path| path.is_file())
+    else {
+        return;
+    };
+    if let Err(e) = std::fs::copy(&src, app_dir.join(DLL_FILE_NAME)) {
+        log::warn!("failed to copy {} next to exe: {e}", DLL_FILE_NAME);
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn install_driver(scm: SC_HANDLE, app_dir: &Path) -> Result<(), String> {
-    let bundled_dir = app_dir.join("proxybridge");
+    let bundled_dir = bundled_dirs(app_dir)
+        .into_iter()
+        .find(|dir| dir.join(DRIVER_FILE_NAME).is_file());
 
     // 1) Copy the signed kernel driver into System32\drivers.
-    let sys_src = bundled_dir.join(DRIVER_FILE_NAME);
-    if !sys_src.is_file() {
-        return Err(format!(
-            "WinDivert driver is not installed and no bundled copy was found at {}",
-            sys_src.display()
-        ));
-    }
+    let sys_src = match bundled_dir.as_ref() {
+        Some(dir) => dir.join(DRIVER_FILE_NAME),
+        None => {
+            return Err(format!(
+                "WinDivert driver is not installed and no bundled copy was found at {}",
+                app_dir.join("windivert").join(DRIVER_FILE_NAME).display()
+            ))
+        }
+    };
     let sys_dest = Path::new(DRIVER_INSTALL_DIR).join(DRIVER_FILE_NAME);
     std::fs::copy(&sys_src, &sys_dest)
         .map_err(|e| format!("failed to install driver file into System32\\drivers: {e}"))?;
 
-    // 2) Copy WinDivert.dll next to our exe so ProxyBridgeCore.dll (loaded
-    //    from the bundled proxybridge/ dir) can resolve it.
-    let dll_src = bundled_dir.join(DLL_FILE_NAME);
+    // 2) Copy WinDivert.dll next to our exe so the loader finds it there.
+    let dll_src = sys_src.with_file_name(DLL_FILE_NAME);
     if dll_src.is_file() {
         if let Err(e) = std::fs::copy(&dll_src, app_dir.join(DLL_FILE_NAME)) {
             log::warn!("failed to copy {} next to exe: {e}", DLL_FILE_NAME);
@@ -155,9 +205,168 @@ fn start_service_and_wait(service: SC_HANDLE) -> Result<(), String> {
     Err("WinDivert service did not reach RUNNING within 5s".to_string())
 }
 
-/// No-op on non-Windows platforms (Linux uses NFQUEUE, which is built into
-/// the kernel; macOS has no ProxyBridge support at all).
+/// Ensure a Windows Firewall inbound allow rule exists for the relay port.
+///
+/// Redirected connections arrive at the relay as *inbound* traffic on whichever
+/// interface the application used. Windows only prompts to allow a program on the
+/// Private profile by default, so on an adapter classified Public — VPN tunnels
+/// nearly always are — the firewall drops the reflected SYN. The symptom is
+/// precisely the confusing one this backend exists to avoid: the proxy reports
+/// itself started, the application just times out, and nothing in the log says
+/// why. Scope the rule to our own executable and this one TCP port so it does not
+/// open anything else up.
+///
+/// Best effort: a stricter firewall policy must not abort the whole start-up, so
+/// the caller only logs a warning on failure.
+#[cfg(target_os = "windows")]
+pub fn ensure_relay_firewall_rule(relay_port: u16) -> Result<(), String> {
+    let exe =
+        std::env::current_exe().map_err(|e| format!("cannot resolve the executable path: {e}"))?;
+    // A fixed name, not one derived from the port: the relay port is picked by the
+    // kernel on every session, so a per-port name would leave one permanent
+    // inbound rule behind for every VPN connection the user ever made.
+    let rule = RELAY_FIREWALL_RULE;
+    let _ = remove_relay_firewall_rule();
+    run_netsh(
+        "add",
+        &[
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            &format!("name={rule}"),
+            "dir=in",
+            "action=allow",
+            "protocol=TCP",
+            &format!("localport={relay_port}"),
+            &format!("program={}", exe.display()),
+            "profile=any",
+            "enable=yes",
+        ],
+    )
+}
+
+/// Remove the relay's inbound rule. Called when the interceptor stops so a user
+/// who turns the per-process proxy off does not keep a firewall hole punched for
+/// the lifetime of the installation.
+#[cfg(target_os = "windows")]
+pub fn remove_relay_firewall_rule() -> Result<(), String> {
+    run_netsh(
+        "delete",
+        &[
+            "advfirewall",
+            "firewall",
+            "delete",
+            "rule",
+            &format!("name={RELAY_FIREWALL_RULE}"),
+        ],
+    )
+}
+
+/// Absolute path of `netsh.exe` in the system directory.
+///
+/// Never let `CreateProcess` resolve this name: it searches the *current
+/// directory* first, and this program runs elevated. The tool is normally
+/// unpacked into a user-writable folder (Desktop, Downloads), so a dropped
+/// `netsh.exe` next to our own executable would be launched with administrator
+/// rights the moment the user connects.
+#[cfg(target_os = "windows")]
+fn netsh_path() -> Result<std::path::PathBuf, String> {
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buffer = [0u16; 260];
+    // SAFETY: the buffer is a valid mutable slice and the call only writes into it.
+    let len = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
+    if len == 0 || len >= buffer.len() {
+        return Err("cannot locate the Windows system directory".to_string());
+    }
+    let dir = String::from_utf16_lossy(&buffer[..len]);
+    Ok(std::path::Path::new(&dir).join("netsh.exe"))
+}
+
+/// Run `netsh` and turn a failure into a message that names what was attempted.
+///
+/// `action` is `"add"` or `"delete"`: the same helper serves both, and a message
+/// that always said "add" made a failed cleanup look like a failed setup.
+#[cfg(target_os = "windows")]
+fn run_netsh(action: &str, args: &[&str]) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    // CREATE_NO_WINDOW is right here and only here: `netsh` is a throwaway
+    // console program whose only role is to write firewall state, and we never
+    // signal it. (Children we send CTRL_BREAK to must keep their console handle;
+    // see AGENTS.md.)
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let netsh = netsh_path()?;
+    let output = std::process::Command::new(netsh)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("cannot run netsh: {e}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = console_text(&output.stderr);
+    let stdout = console_text(&output.stdout);
+    let detail = if stderr.trim().is_empty() {
+        stdout.trim().to_string()
+    } else {
+        stderr.trim().to_string()
+    };
+    Err(format!(
+        "netsh could not {action} the relay firewall rule: {detail}"
+    ))
+}
+
+/// Decode a console program's output.
+///
+/// `netsh` is a Windows console program: when its output is redirected it is written
+/// in the ANSI code page (GBK on a Chinese installation), not UTF-8, so
+/// `from_utf8_lossy` turned the one line that explains the failure into question
+/// marks. `MultiByteToWideChar` with `CP_ACP` is what the console itself uses.
+#[cfg(target_os = "windows")]
+fn console_text(bytes: &[u8]) -> String {
+    use windows::Win32::Globalization::{
+        MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS,
+    };
+
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let length =
+        unsafe { MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, None) };
+    if length <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut wide = vec![0u16; length as usize];
+    let written = unsafe {
+        MultiByteToWideChar(
+            CP_ACP,
+            MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+            bytes,
+            Some(&mut wide),
+        )
+    };
+    if written <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    String::from_utf16_lossy(&wide[..written as usize])
+}
+
+/// No-op on non-Windows platforms (Linux intercepts at the socket layer with
+/// cgroup/eBPF and needs no kernel module or firewall rule; macOS has no
+/// per-process proxy at all, so this never gets called there).
 #[cfg(not(target_os = "windows"))]
 pub fn ensure_windivert_driver(_app_dir: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+/// No-op off Windows; see [`ensure_relay_firewall_rule`](self).
+#[cfg(not(target_os = "windows"))]
+pub fn ensure_relay_firewall_rule(_relay_port: u16) -> Result<(), String> {
+    Ok(())
+}
+
+/// No-op off Windows; see [`remove_relay_firewall_rule`](self).
+#[cfg(not(target_os = "windows"))]
+pub fn remove_relay_firewall_rule() -> Result<(), String> {
     Ok(())
 }

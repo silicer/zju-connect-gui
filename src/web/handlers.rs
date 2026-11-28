@@ -177,14 +177,36 @@ pub struct StatusSnapshot {
     pub session_active: bool,
     pub ready: bool,
     pub awaiting: Option<String>,
+    /// `windows` / `linux` / `macos` / other, so the UI does not have to guess the
+    /// platform from `navigator.platform` (deprecated, and it reports `Win32` for
+    /// ARM64 Windows where the per-process proxy is not available).
+    pub os: String,
+    /// Whether this build can actually do per-process proxying.
+    pub process_proxy_supported: bool,
+    /// The default process list for this OS, so the UI does not have to hardcode a
+    /// second copy of `default_process_proxy_processes()`.
+    pub default_process_proxy_processes: Vec<String>,
 }
 
 pub async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
     let snap = state.manager.snapshot();
+    let os = if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "other"
+    };
     Json(StatusSnapshot {
         session_active: snap.session_active,
         ready: snap.ready,
         awaiting: snap.awaiting,
+        os: os.to_string(),
+        process_proxy_supported: crate::backend::proxy::perproc::is_supported(),
+        default_process_proxy_processes:
+            crate::backend::launch_options::default_process_proxy_processes(),
     })
     .into_response()
 }

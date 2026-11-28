@@ -53,7 +53,7 @@ src/
     server.rs                axum router, port selection, SSE endpoint
     handlers.rs              REST API: start/stop, settings, status, elevate
     bridge.rs                WebUiBridge: ProxyEvent → SSE broadcast channel
-    assets.rs                embedded frontend assets (Pico.css, Alpine.js, htmx)
+    assets.rs                embedded frontend assets (Pico.css, Alpine.js)
   tray.rs + tray/            system tray (ksni on Linux, tray-icon on Windows/macOS);
                              left-click opens browser, menu has show + quit
   main.rs                    entrypoint: single-instance lock, ProxyManager init,
@@ -103,11 +103,104 @@ scripts/                     build_linux_appimage.sh
 - Closing the browser tab does NOT stop the background process. Quit only via
   the tray menu or Ctrl+C in the terminal.
 
+## Per-process proxy
+
+In "proxy only" mode (non-TUN) you can route a chosen set of applications
+through the local SOCKS5 proxy instead of the whole machine. This is a
+first-party implementation in `src/backend/proxy/perproc/`; no third-party
+proxifier library is loaded.
+
+Both platforms share the same userspace half: a small TCP relay that speaks
+SOCKS5 to the zju-connect proxy, plus an interceptor that gets traffic to it.
+They differ only in how the kernel side redirects — and in where the relay
+listens: `0.0.0.0` on Windows (a reflected SYN targets the application's own
+interface address, so a loopback-bound relay would never see it) and `127.0.0.1`
+on Linux (the eBPF hook rewrites the destination to loopback up front).
+
+- **Windows** (`perproc/windows.rs`): WinDivert captures outbound IPv4 TCP SYNs,
+  looks up the owning process via `GetExtendedTcpTable`, and *reflects* the
+  packet back in with the addresses swapped and the destination port replaced by
+  the relay port. The application keeps thinking it talks to the real server;
+  the relay learns the original destination from the accepted connection's
+  local/peer addresses. Checksums are recomputed in-process (no dependency on
+  `WinDivertHelperCalcChecksums`). A connection that cannot be attributed to a
+  process is forwarded unchanged rather than dropped.
+- **Linux** (`perproc/linux.rs` + the `ebpf/` crate): the aya-loaded eBPF object
+  holds two cgroup socket-address programs, one sockops program and three
+  scheduler tracepoints.
+  `cgroup/connect4` and `cgroup/connect6` rewrite TCP `connect()` destinations to
+  the loopback relay; `sockops/TCP_CONNECT_CB` records the original destination
+  under the freshly-assigned source port (the `connect` hooks run before the port
+  exists, so the mapping has to be written later). The tracepoints keep the
+  allowlist current between scans: `sched_process_exec` pushes the new thread
+  group through a ring buffer that a dedicated thread wakes on immediately, so a
+  program is proxied from its very first connection; `sched_process_exit` removes
+  a dead thread group straight away instead of waiting for the 10-second scan;
+  `sched_process_fork` extends the selection to a child that never execs (a daemon
+  forking workers, which no exec tracepoint would ever report). The exec event is
+  delivered asynchronously to a userspace thread, so a program that connects within
+  microseconds of starting can still have its very first connection go out
+  unproxied — the window is now the ring-buffer wakeup instead of the 10-second
+  scan, but it is not zero.
+  The cgroup programs are attached to the logged-in user's slice
+  (`user-1000.slice`, or `user-<uid>.slice` for the invoking uid under
+  `sudo`/`pkexec`/`doas`), not to this GUI's own leaf scope: on a systemd desktop
+  a terminal-launched `xfreerdp` lives in a sibling `app-*.scope` — or, on X11,
+  light-dm, SSH and tmux, in `session-<n>.scope` next to the manager unit — and
+  would otherwise never be seen.
+
+Notable design decisions, all of which exist to avoid the failure modes of
+off-the-shelf proxifiers:
+
+- **No per-source-port decision cache.** Decisions are keyed by the full
+  4-tuple, and a fresh SYN always evicts any stale entry for its key, so
+  ephemeral-port reuse cannot inherit an old verdict.
+- **Proxy endpoint and self always bypass.** The relay's own upstream socket to
+  the SOCKS proxy can never be captured back into the relay: on Windows the
+  destination is compared against the configured proxy endpoint and our own pid
+  is skipped, and on Linux our pid (plus the VPN client's) sits in a kernel-side
+  exclusion array that wins over the allowlist. That is what makes a `*` process
+  pattern safe.
+- **The relay port is opened in the Windows Firewall.** Redirected connections
+  arrive as inbound traffic, and VPN adapters are usually classified Public, so
+  without an explicit inbound allow rule the firewall silently drops the
+  reflected SYN: the proxy claims it started and the application just times out.
+  The rule is scoped to this executable and the relay's TCP port, on all
+  profiles, uses a fixed name so sessions do not accumulate rules, and is
+  removed on stop.
+- **Only the allowlist is redirected; the routing decision is made where the
+  process list lives.** On Linux the kernel reports which process connected but
+  the userspace relay resolves its executable name and decides between SOCKS5 and
+  a direct dial, so editing the process list does not require reloading a
+  program. The kernel only consults an allowlist of thread groups so that
+  unrelated traffic is never rewritten.
+- **Every connection is re-decided, and a live flow is never evicted.** A fresh
+  SYN on a known 4-tuple ends the previous connection's bookkeeping before the
+  new one is routed, and the NAT table only ages out entries that never got
+  accepted or are already closed — an established RDP session is not swept away
+  after a minute.
+- **TCP only.** RDP falls back to TCP when its UDP transport is unavailable, so
+  this is a performance limitation, not a functional one.
+
+Limitations: needs administrator/root; on Windows it is IPv4-only (the
+attribution table and the relay are IPv4) and x86_64-only (WinDivert ships no
+ARM64 driver); on Linux it needs kernel ≥ 5.8 (cgroup `connect` hooks, `bpf_link`
+and `BPF_MAP_TYPE_RINGBUF` for the process-startup wakeup), attach rights on a
+user-session cgroup, and a build that managed to compile the eBPF object. If the
+scheduler tracepoints cannot be attached (no tracefs, no `CAP_PERFMON`) the three
+of them are skipped together and the proxy logs that new processes may have their
+first connection go out unproxied; the eBPF object's `kprobe`-equivalent paths are
+deliberately not used as a fallback. A release built without nightly + `rust-src` +
+`bpf-linker` still runs, but the per-process proxy refuses to start with an
+actionable message. macOS has no backend, and the setting is ignored there with
+a log line explaining why.
+
 ## Known limitations
 
 - The "browse..." button for the EIP browser program is a stub (paste the
   path manually for now).
 - macOS compiles but is not exercised in CI.
+- The per-process proxy is TCP-only and has no macOS backend.
 - On GNOME the tray icon requires the AppIndicator/KStatusNotifierItem
   shell extension (KDE Plasma works out of the box).
 - Credentials are stored in plaintext in `gui_settings.json` (0600 on Unix)

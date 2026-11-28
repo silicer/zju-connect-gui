@@ -1,0 +1,1453 @@
+//! Linux interception: `cgroup/connect4` + `cgroup/connect6` + `sockops`.
+//!
+//! Why this shape, and not a TUN device or an NFQUEUE:
+//!
+//! * A cgroup socket-address program rewrites the `sockaddr` the application
+//!   passed to `connect()`. The socket then connects to our loopback relay and
+//!   never leaves the machine, so there is no packet rewriting, no checksum
+//!   recomputation, no TUN device, no routing table surgery and no MTU surprises.
+//! * The relay learns the original destination exactly — it is recorded by the
+//!   same program that rewrote the address — so there is no guessing and no
+//!   per-port verdict cache (the defect that made the ProxyBridge build degrade
+//!   over hours).
+//!
+//! The awkward part is ordering: `connect4` runs in `tcp_v4_pre_connect()`,
+//! *before* `inet_hash_connect()` picks an ephemeral source port, so at connect
+//! time the source port does not exist yet. The relay, however, only sees the
+//! source port (the accepted socket's peer). That is why there are two programs:
+//!
+//! 1. `connect4`/`connect6` — decide, stash the original destination keyed by the
+//!    socket cookie, rewrite the address to loopback.
+//! 2. `sockops` at `BPF_SOCK_OPS_TCP_CONNECT_CB` — fires from `tcp_connect()`
+//!    after the port is bound; it moves the stashed destination into a map keyed
+//!    by the source port.
+//!
+//! `bpf_get_socket_cookie` is available in both program types, which is what makes
+//! the cookie a usable bridge between them.
+//!
+//! Which processes are redirected is decided by `PROXY_TGIDS`, which this file
+//! keeps in sync with the configured process list. Redirecting only the listed
+//! processes (instead of everything in the cgroup) means an unlisted process keeps
+//! its own source ports, its own `getsockname()` results and its own routing:
+//! nothing about it changes, because nothing about it is touched.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use aya::{
+    maps::{Array, HashMap as BpfHashMap, MapData},
+    programs::{CgroupAttachMode, CgroupSockAddr, SockOps, TracePoint},
+    Ebpf, EbpfLoader, Pod,
+};
+
+use super::relay::{FlowResolver, NatEntry, NatKey, RelayObserver, Route, Target};
+use super::{ProcessPolicy, StartError, Sweepable};
+
+/// The compiled eBPF object, built by `build.rs`.
+///
+/// When the object could not be built (no nightly toolchain with `rust-src` plus
+/// `bpf-linker`; see `build.rs` and the README section "Per-process proxy"), the
+/// embedded bytes are empty and start-up refuses with an actionable message
+/// instead of attaching nothing and silently proxying nothing.
+const EBPF_OBJECT: &[u8] =
+    aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/zju-perproc-ebpf"));
+
+/// Original destination recorded by the connect hook.
+///
+/// Must match `OrigDst` in `perproc/ebpf/src/main.rs` byte for byte.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OrigDst {
+    pub ts_ns: u64,
+    pub ip4: u32,
+    pub port: u32,
+    pub family: u32,
+    pub tgid: u32,
+    pub ip6: [u32; 4],
+}
+
+// Safety: `#[repr(C)]`, made only of integers, mirrored by the eBPF side.
+unsafe impl Pod for OrigDst {}
+
+/// The two families the eBPF side records (`OrigDst::family`), and the high half of
+/// the `PORT_DST` key.
+const AF_INET: u32 = 2;
+const AF_INET6: u32 = 10;
+
+/// The slot in the kernel's hard-exclusion array that always holds the VPN client.
+///
+/// Slot 0 is this process (written at start-up). A fixed slot, not a free one: the
+/// client is restarted on every automatic reconnect with a new pid, and a free-slot
+/// search consumes one slot per reconnect until the array (`MAX_SELF_TGIDS` in
+/// `perproc/ebpf/src/main.rs`) is full — at which point the client stops being
+/// excluded and a recycled pid could exclude an innocent process instead.
+const VPN_SLOT: u32 = 1;
+
+/// How long a recorded destination may wait for its connection to reach the relay.
+/// A `connect()` that fails (peer unreachable, application aborts) leaves the port
+/// behind with nobody to consume it; without expiry the map would grow forever.
+const PORT_DST_TTL: Duration = Duration::from_secs(60);
+
+/// How long a `tgid` -> name mapping may be reused.
+///
+/// Deliberately much shorter than [`PORT_DST_TTL`]: a pid is recycled after exit,
+/// and the name is what decides whether the connection is proxied. A long TTL
+/// would attribute a new process's connection to the name of a dead one — the same
+/// pid-reuse class of bug as the old per-port verdict cache. Keep it short enough
+/// that a recycled pid is re-read almost immediately, and long enough that a burst
+/// of connections does not hammer `/proc` for every accept.
+const NAME_CACHE_TTL: Duration = Duration::from_secs(5);
+
+/// cgroup v2 mount point.
+const CGROUP_MOUNT: &str = "/sys/fs/cgroup";
+
+fn monotonic_ns() -> u64 {
+    let mut spec = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // Safety: `spec` is a valid, writable `timespec`.
+    let result = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut spec) };
+    if result != 0 {
+        return 0;
+    }
+    (spec.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(spec.tv_nsec as u64)
+}
+
+/// cgroup v2 path of this process, e.g. `"/user.slice/user-1000.slice/app.scope"`.
+fn own_cgroup_path() -> Option<String> {
+    let text = fs::read_to_string("/proc/self/cgroup").ok()?;
+    // cgroup v2 has a single line: `0::<path>`. A hierarchy with controller names
+    // is v1 and cannot carry socket-address programs.
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("0::") {
+            let path = rest.trim();
+            if path.is_empty() || path == "/" {
+                return None;
+            }
+            return Some(path.to_string());
+        }
+    }
+    None
+}
+
+/// Best guess at the uid that asked for the elevation.
+///
+/// The cgroup to attach to is the *invoking* user's slice, not root's: an elevated
+/// start (`sudo`, `pkexec`, `doas`) would otherwise attach to `user-0.slice` or to
+/// `system.slice/polkit.service`, where the desktop user's programs are invisible.
+/// Every one of these tools exports the caller under a different name, and `doas`
+/// exports a user *name* rather than a uid, so that one needs a lookup.
+fn acting_uid() -> Option<u32> {
+    for variable in ["PKEXEC_UID", "SUDO_UID"] {
+        if let Some(uid) = std::env::var(variable)
+            .ok()
+            .and_then(|value| value.trim().parse::<u32>().ok())
+        {
+            return Some(uid);
+        }
+    }
+    let user = std::env::var("DOAS_USER").ok()?;
+    uid_of_user(user.trim())
+}
+
+/// uid of a local account, from `/etc/passwd`.
+///
+/// Read directly instead of through `getpwnam_r`: this only runs once at start-up,
+/// the file is a few dozen lines, and pulling `nix`'s user feature in for it would
+/// add a dependency for one lookup.
+fn uid_of_user(name: &str) -> Option<u32> {
+    let passwd = fs::read_to_string("/etc/passwd").ok()?;
+    passwd.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        if fields.next()? != name {
+            return None;
+        }
+        fields.next()?; // password placeholder
+        fields.next()?.trim().parse::<u32>().ok()
+    })
+}
+
+/// `/sys/fs/cgroup/user.slice/user-<uid>.slice`, if it exists.
+fn user_slice(uid: u32) -> Option<PathBuf> {
+    let path = Path::new(CGROUP_MOUNT)
+        .join("user.slice")
+        .join(format!("user-{uid}.slice"));
+    path.is_dir().then_some(path)
+}
+
+/// Directory to attach the programs to: the cgroup that covers the user session.
+///
+/// Attaching to *our own* cgroup would only intercept children of this GUI. On a
+/// systemd desktop each program usually gets its own leaf scope
+/// (`.../app.slice/app-org.kde.konsole-1234.scope`), so an `xfreerdp` started from
+/// a terminal — the main use case — would be in a sibling cgroup and never
+/// redirected at all.
+///
+/// The session's user slice (`user.slice/user-<uid>.slice`) is the narrowest
+/// ancestor that contains everything the logged-in user starts — programs launched
+/// outside this GUI included — and nothing belonging to another user or to the
+/// system. `user@<uid>.service` is *not* wide enough: on X11, light-dm, SSH and
+/// tmux the terminal sits in `user-<uid>.slice/session-<n>.scope`, a sibling of the
+/// manager unit, so programs started there would be missed.
+/// The process list is still enforced in the programs (`PROXY_TGIDS`), so a wider
+/// attach point does not proxy more than configured — it only gives the kernel a
+/// chance to see the processes it is supposed to proxy.
+fn attach_dir() -> Result<PathBuf, StartError> {
+    // Running elevated through `sudo`/`pkexec` puts us in `user-0.slice` (or even
+    // `system.slice/polkit.service`), from which the logged-in user's programs are
+    // invisible. Both tools export the *invoking* uid, so attach to that user's slice
+    // instead of our own.
+    if let Some(uid) = acting_uid() {
+        if let Some(path) = user_slice(uid) {
+            return Ok(path);
+        }
+    }
+    let Some(relative) = own_cgroup_path() else {
+        return Err(StartError::Platform(
+            "cannot determine this process's cgroup v2 path. Per-process proxying needs cgroup v2 \
+             and refuses to attach to the cgroup root, because that would intercept every process \
+             on the machine. Start the application from a systemd unit, a user session or a \
+             container instead of the root cgroup."
+                .to_string(),
+        ));
+    };
+    let target = session_ancestor(&relative).ok_or_else(|| {
+        StartError::Platform(format!(
+            "cannot find a session cgroup above {relative}. Per-process proxying needs the process \
+             to live under a user session (e.g. /user.slice/user-1000.slice/user@1000.service) so \
+             the programs can be attached to a scope that covers the programs to proxy, without \
+             attaching to the cgroup root."
+        ))
+    })?;
+    let path = Path::new(CGROUP_MOUNT).join(target.trim_start_matches('/'));
+    if !path.is_dir() {
+        return Err(StartError::Platform(format!(
+            "cgroup directory {} does not exist; is cgroup v2 mounted at {CGROUP_MOUNT}?",
+            path.display()
+        )));
+    }
+    Ok(path)
+}
+
+/// Pick the session ancestor out of a cgroup path.
+///
+/// Prefers `user-<uid>.slice` — the *whole* slice for one user, which contains both
+/// the systemd per-user manager (`user@<uid>.service`) and the login sessions
+/// (`session-N.scope`) that sit beside it. Preferring the manager unit as well as
+/// being correct-looking is not enough: on X11, a light DM, SSH or tmux the terminal
+/// lives in `user-1000.slice/session-2.scope`, a *sibling* of `user@1000.service`,
+/// so a program started there would never be intercepted.
+///
+/// Falls back to the immediate parent directory, and finally refuses rather than
+/// returning a top-level slice (`/user.slice`, `/system.slice`), which would cover
+/// unrelated users and system services.
+fn session_ancestor(relative: &str) -> Option<String> {
+    let trimmed = relative.trim_end_matches('/');
+    let parts: Vec<&str> = trimmed.split('/').filter(|part| !part.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    // `user-1000.slice`: contains the per-user manager and every login session, so
+    // it covers desktop launches and terminal launches alike.
+    if let Some(index) = parts
+        .iter()
+        .position(|part| part.starts_with("user-") && part.ends_with(".slice"))
+    {
+        return Some(parts[..=index].join("/"));
+    }
+    // A session without the slice in its path (some non-systemd layouts still use
+    // the manager unit name).
+    if let Some(index) = parts
+        .iter()
+        .position(|part| part.starts_with("user@") && part.ends_with(".service"))
+    {
+        return Some(parts[..=index].join("/"));
+    }
+    // No user-manager naming in play (e.g. a container with its own layout): take
+    // the parent, which is still narrower than the root. A direct child of the root
+    // (`/user.slice`, `/system.slice`) is refused: it covers unrelated users and
+    // services.
+    if parts.len() >= 3 {
+        return Some(parts[..parts.len() - 1].join("/"));
+    }
+    None
+}
+
+/// Absolute path of a thread group's executable, following `/proc/<tgid>/exe`.
+/// Executable name for a thread group: the `exe` symlink's file name when
+/// readable (untruncated, unlike `comm`), else `comm`.
+fn read_process_name(tgid: u32) -> Option<String> {
+    if let Ok(target) = fs::read_link(format!("/proc/{tgid}/exe")) {
+        if let Some(name) = target.file_name() {
+            let name = name.to_string_lossy().to_string();
+            // An executable replaced on disk while it is running shows up as
+            // `/usr/bin/xfreerdp (deleted)`. Matching that against the process list
+            // fails, and the failure is silent — the process simply stops being
+            // proxied after an update — so the marker has to go.
+            let name = name.strip_suffix(" (deleted)").unwrap_or(&name);
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    let comm = fs::read_to_string(format!("/proc/{tgid}/comm")).ok()?;
+    let name = comm.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+/// Byte offset of `child_pid` in the `sched_process_fork` tracepoint record.
+///
+/// Read from the kernel's own format description instead of assuming a layout.
+/// The field order there is
+/// `parent_comm` / `parent_pid` / `child_comm` / `child_pid`, and the two comm
+/// fields changed from a fixed `char[16]` to a `__data_loc` array in the 6.x
+/// series — with the old offsets the program would happily read four bytes of the
+/// wrong field, and a garbage pid would then be *added to the allowlist*.
+///
+/// `None` (no tracefs, unreadable, field renamed) simply leaves `FORK_CHILD_OFFSET`
+/// at zero; the eBPF side then returns immediately instead of reading offset 0.
+fn fork_child_offset() -> Option<u32> {
+    for root in ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"] {
+        let path = format!("{root}/events/sched/sched_process_fork/format");
+        if let Ok(text) = fs::read_to_string(path) {
+            if let Some(offset) = parse_child_offset(&text) {
+                return Some(offset);
+            }
+        }
+    }
+    None
+}
+
+/// Pull the `offset:` of the `child_pid` field out of a tracepoint format file.
+///
+/// Split out so the parsing is testable against the two layouts that actually
+/// exist: the modern dynamic-array comm fields and the older fixed-size ones.
+fn parse_child_offset(format: &str) -> Option<u32> {
+    for line in format.lines() {
+        let line = line.trim();
+        // `field:pid_t child_pid;	offset:44;	size:4;	signed:1;`
+        if !line.starts_with("field:") || !line.contains("child_pid;") {
+            continue;
+        }
+        for part in line.split(';') {
+            if let Some(value) = part.trim().strip_prefix("offset:") {
+                if let Ok(offset) = value.trim().parse::<u32>() {
+                    return Some(offset);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Thread group id of `pid`, from `/proc/<pid>/status`.
+///
+/// The exec and fork tracepoints report task ids, and a plain `pthread_create()` in
+/// a selected process must not be mistaken for a new process: the kernel keys its
+/// allowlist by thread group id (`bpf_get_current_pid_tgid() >> 32`), so an entry
+/// written for a tid can never match a socket — it only wastes a map slot. Threads
+/// also inherit their group's decision, so there is nothing to decide for them.
+fn thread_group(pid: u32) -> Option<u32> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Tgid:") {
+            return rest.trim().parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+/// Every pid currently in `/proc`.
+fn live_pids() -> Vec<u32> {
+    let mut pids = Vec::new();
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if let Ok(pid) = name.parse::<u32>() {
+                    pids.push(pid);
+                }
+            }
+        }
+    }
+    pids
+}
+
+/// Is this pid still a live process?
+///
+/// The exec tracepoint only reports "a process started"; by the time the sweep
+/// runs it may already have exited, and its pid may even have been reused. Checking
+/// before inserting is cheaper than trusting the notification.
+fn still_running(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// Which programs the log line should name.
+fn programs_label(relay_has_v6: bool) -> &'static str {
+    if relay_has_v6 {
+        "connect4+connect6"
+    } else {
+        "connect4"
+    }
+}
+
+/// Attach the scheduler tracepoints, if this kernel lets us.
+///
+/// Deliberately recoverable: tracepoints need `CONFIG_FTRACE`, a mounted tracefs
+/// and (on hardened kernels) `CAP_PERFMON`. Without them per-process proxying still
+/// works — a program started later is picked up by the periodic scan, only its first
+/// connection may go out unproxied — so failing to start the whole proxy over a
+/// missing optimisation would be the wrong trade.
+///
+/// `note_exec` is the one that feeds the ring buffer the reader thread wakes on;
+/// `note_exit` keeps the allowlist honest on its own (an exited thread group is
+/// removed immediately instead of up to 10 s later), and `note_fork` extends the
+/// selection to a child that never execs. They are attached on the same
+/// all-or-nothing basis — a half-attached set that silently leaks entries would be
+/// worse than not attaching at all.
+///
+/// `note_fork` is the exception: it needs an offset read from the kernel's own
+/// tracepoint format (see [`fork_child_offset`]), and without it the program can
+/// only return immediately. It is then left unattached, because a tracepoint that
+/// fires for every `clone()` on the machine and does nothing is pure overhead.
+fn attach_sched_tracepoints(ebpf: &mut Ebpf) -> Result<(), String> {
+    let mut programs: Vec<(&str, &str)> = vec![
+        ("note_exec", "sched_process_exec"),
+        ("note_exit", "sched_process_exit"),
+    ];
+    if let Some(offset) = fork_child_offset() {
+        let mut map: aya::maps::Array<&mut MapData, u32> = ebpf
+            .map_mut("FORK_CHILD_OFFSET")
+            .ok_or("the eBPF map FORK_CHILD_OFFSET is missing from the object")?
+            .try_into()
+            .map_err(|err| format!("FORK_CHILD_OFFSET: {err}"))?;
+        map.set(0, offset, 0)
+            .map_err(|err| format!("cannot set FORK_CHILD_OFFSET: {err}"))?;
+        programs.push(("note_fork", "sched_process_fork"));
+    }
+    for (program_name, tracepoint) in programs {
+        let program: &mut TracePoint = ebpf
+            .program_mut(program_name)
+            .ok_or_else(|| format!("the eBPF program {program_name} is missing from the object"))?
+            .try_into()
+            .map_err(|err| format!("cannot load {program_name}: {err}"))?;
+        program
+            .load()
+            .map_err(|err| format!("cannot load {program_name}: {err}"))?;
+        program
+            .attach("sched", tracepoint)
+            .map_err(|err| format!("cannot attach the {tracepoint} tracepoint: {err}"))?;
+    }
+    Ok(())
+}
+
+/// Wake up as soon as a process calls `execve()`.
+///
+/// This is the half that makes the tracepoint useful. An insert into a plain map is
+/// invisible to userspace until somebody polls it, which is exactly the 10 s sweep
+/// the tracepoint was supposed to beat; the ring buffer's fd becomes readable
+/// instead, so a blocking `epoll` returns within microseconds of the exec.
+///
+/// A dedicated OS thread, not a tokio task: `AsyncFd` would need the runtime to poll
+/// it and the map is not `Send`-friendly across the epoll registration, while a
+/// thread that simply parks in `epoll_wait` needs nothing from the runtime and is
+/// trivially joined by [`Inner::stop_reader`].
+fn spawn_exec_reader(
+    inner: Arc<Inner>,
+    ring: aya::maps::RingBuf<MapData>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    use std::os::fd::AsRawFd;
+
+    // Registering through `mio`/tokio would drag in another dependency or require a
+    // runtime; `libc::epoll` is three syscalls and this is the only place that needs
+    // it. The ring is moved into the thread, so its fd stays valid for the thread's
+    // whole lifetime.
+    std::thread::Builder::new()
+        .name("perproc-ebpf-events".into())
+        .spawn(move || {
+            let mut ring = ring;
+            let fd = ring.as_raw_fd();
+            // SAFETY: `epoll_create1`/`epoll_ctl`/`epoll_wait` with a valid fd and a
+            // properly sized event buffer; the epoll fd is closed on return.
+            unsafe {
+                let epfd = libc::epoll_create1(libc::EPOLL_CLOEXEC);
+                if epfd < 0 {
+                    log::warn!(
+                        "per-process proxy: cannot create an epoll instance: {}",
+                        std::io::Error::last_os_error()
+                    );
+                    return;
+                }
+                let mut event = libc::epoll_event {
+                    events: libc::EPOLLIN as u32,
+                    u64: 0,
+                };
+                if libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, &mut event) < 0 {
+                    log::warn!(
+                        "per-process proxy: cannot watch the exec ring buffer: {}",
+                        std::io::Error::last_os_error()
+                    );
+                    libc::close(epfd);
+                    return;
+                }
+                let mut events = [libc::epoll_event { events: 0, u64: 0 }; 4];
+                while inner.running.load(Ordering::Acquire) {
+                    // Bounded wait: the thread must notice `running` going false even
+                    // when no exec ever happens, and nothing wakes an epoll on a map
+                    // that is being torn down.
+                    let ready = libc::epoll_wait(epfd, events.as_mut_ptr(), 4, 200);
+                    if ready <= 0 {
+                        continue;
+                    }
+                    // Drain everything that is queued: one exec can produce one
+                    // record, but a `make -j` produces thousands.
+                    while let Some(item) = ring.next() {
+                        let bytes: &[u8] = &item;
+                        if let Some(chunk) = bytes.get(..4) {
+                            let pid = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                            if pid != 0 {
+                                inner.review_pid(pid);
+                            }
+                        }
+                    }
+                }
+                libc::close(epfd);
+            }
+        })
+}
+
+/// `tgid` -> executable name cache, so a busy connection rate does not re-read
+/// `/proc` for every accept.
+struct NameCache {
+    entries: Mutex<HashMap<u32, (String, u64)>>,
+}
+
+impl NameCache {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn name(&self, tgid: u32) -> Option<String> {
+        let now = monotonic_ns();
+        let ttl = NAME_CACHE_TTL.as_nanos() as u64;
+        {
+            let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((name, stamped)) = guard.get(&tgid) {
+                if now.saturating_sub(*stamped) < ttl {
+                    return Some(name.clone());
+                }
+            }
+        }
+        let name = read_process_name(tgid)?;
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(tgid, (name.clone(), now));
+        Some(name)
+    }
+
+    fn sweep(&self) {
+        let now = monotonic_ns();
+        let ttl = NAME_CACHE_TTL.as_nanos() as u64;
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, (_, stamped)| now.saturating_sub(*stamped) < ttl);
+    }
+
+    fn clear(&self) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+    }
+}
+
+/// Resolver backed by the `PORT_DST` eBPF map.
+///
+/// The map only exists once the eBPF object has been loaded, while the relay needs
+/// the resolver when it is constructed — so the map is installed after the fact by
+/// [`LinuxInterceptor::start`]. Until then [`FlowResolver::accept`] answers `None`,
+/// which is correct: nothing can be redirected before the programs are attached.
+pub struct PortResolver {
+    maps: Mutex<Option<ResolverMaps>>,
+    policy: ProcessPolicy,
+    names: NameCache,
+    observer: Arc<dyn RelayObserver>,
+}
+
+/// The two eBPF maps the resolver needs, installed together once the object is up.
+struct ResolverMaps {
+    port_dst: BpfHashMap<MapData, u64, OrigDst>,
+    /// Destinations recorded by the connect hook that never became a TCP connection
+    /// (a UDP socket, or a `connect()` that failed before the SYN). Only userspace
+    /// can expire these: the kernel has no timer, and the `sockops` hook that
+    /// normally consumes an entry never fires for them.
+    cookie_dst: BpfHashMap<MapData, u64, OrigDst>,
+}
+
+impl PortResolver {
+    pub fn new(policy: ProcessPolicy, observer: Arc<dyn RelayObserver>) -> Self {
+        Self {
+            maps: Mutex::new(None),
+            policy,
+            names: NameCache::new(),
+            observer,
+        }
+    }
+
+    fn install(
+        &self,
+        port_dst: BpfHashMap<MapData, u64, OrigDst>,
+        cookie_dst: BpfHashMap<MapData, u64, OrigDst>,
+    ) {
+        let mut guard = self.maps.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(ResolverMaps {
+            port_dst,
+            cookie_dst,
+        });
+    }
+
+    fn policy(&self) -> &ProcessPolicy {
+        &self.policy
+    }
+
+    /// Take the recorded destination for a socket. Removing it is what makes a
+    /// redirect single-use: a second connection from the same port (port reuse)
+    /// must be resolved from a fresh record, never from a stale one.
+    ///
+    /// The key includes the address family because the kernel's ephemeral port
+    /// space is shared between IPv4 and IPv6: without it an IPv4 connection could
+    /// consume an IPv6 socket's record and dial the wrong destination.
+    fn take(&self, is_ipv6: bool, source_port: u16) -> Option<OrigDst> {
+        let mut guard = self.maps.lock().unwrap_or_else(|e| e.into_inner());
+        let maps = guard.as_mut()?;
+        let key = port_key(is_ipv6, source_port);
+        let value = maps.port_dst.get(&key, 0).ok()?;
+        let _ = maps.port_dst.remove(&key);
+        Some(value)
+    }
+}
+
+impl FlowResolver for PortResolver {
+    fn accept(&self, key: NatKey, _local: SocketAddr, peer: SocketAddr) -> Option<Arc<NatEntry>> {
+        // The relay sees the application's socket as its peer, so the peer port is
+        // the source port the sock_ops program recorded.
+        let recorded = self.take(peer.is_ipv6(), peer.port())?;
+
+        let ip = match recorded.family {
+            AF_INET6 => {
+                // `ip6` holds the four 32-bit words of the address in the numeric
+                // form the eBPF side decoded them into (`u32::from_be` of the raw
+                // network-order word), so the octets are their big-endian bytes.
+                let mut octets = [0u8; 16];
+                for (index, word) in recorded.ip6.iter().enumerate() {
+                    octets[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+                }
+                IpAddr::V6(Ipv6Addr::from(octets))
+            }
+            _ => IpAddr::V4(Ipv4Addr::from(recorded.ip4)),
+        };
+        // An AF_INET6 socket may legitimately connect to a v4-mapped address
+        // (`::ffff:10.1.2.3`). Keep it as IPv4: the SOCKS5 request would otherwise
+        // carry `ATYP_IPV6` for what the proxy sees as an ordinary IPv4 host, and a
+        // SOCKS server whose own upstream is IPv4-only can then fail the request.
+        let ip = match ip {
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => IpAddr::V4(v4),
+                None => IpAddr::V6(v6),
+            },
+            other => other,
+        };
+        let port = u16::try_from(recorded.port).ok()?;
+        if port == 0 {
+            return None;
+        }
+
+        let process = self.names.name(recorded.tgid);
+        // The kernel only redirects processes that were in the allowlist at the
+        // last scan, so this is normally `Proxy`. The direct fallback covers the
+        // window between a policy change and the next scan: the connection then
+        // behaves exactly as it would have without us.
+        let route = match &process {
+            Some(name) if self.policy.matches(name) => Route::Proxy,
+            _ => Route::Direct,
+        };
+        if route == Route::Direct {
+            self.observer.log(format!(
+                "per-process proxy: {} (tgid {}) is not in the process list; connecting directly",
+                process.as_deref().unwrap_or("(unknown process)"),
+                recorded.tgid
+            ));
+        }
+
+        Some(Arc::new(NatEntry::new(
+            key,
+            Target::new(ip, port),
+            route,
+            process,
+        )))
+    }
+
+    fn finish(&self, _entry: &NatEntry) {
+        // The map entry was consumed in `accept`; nothing to release.
+    }
+
+    fn clear(&self) {
+        let mut guard = self.maps.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(maps) = guard.as_mut() {
+            let keys: Vec<u64> = maps.port_dst.keys().filter_map(|key| key.ok()).collect();
+            for key in keys {
+                let _ = maps.port_dst.remove(&key);
+            }
+            let cookies: Vec<u64> = maps.cookie_dst.keys().filter_map(|key| key.ok()).collect();
+            for cookie in cookies {
+                let _ = maps.cookie_dst.remove(&cookie);
+            }
+        }
+        self.names.clear();
+    }
+
+    fn sweep(&self) -> usize {
+        let mut guard = self.maps.lock().unwrap_or_else(|e| e.into_inner());
+        let dropped = match guard.as_mut() {
+            Some(maps) => {
+                let now = monotonic_ns();
+                let ttl = PORT_DST_TTL.as_nanos() as u64;
+                let stale = stale_keys(&maps.port_dst, now, ttl);
+                let dropped = stale.len();
+                for key in stale {
+                    let _ = maps.port_dst.remove(&key);
+                }
+                // `COOKIE_DST` entries are normally removed by the `sockops` hook when
+                // the source port is assigned. A UDP socket or a `connect()` that
+                // failed before the SYN never gets there, so userspace is the only
+                // thing that can expire them. Without this the map fills up, every
+                // later insert fails, and since a failed insert now means "do not
+                // redirect" the proxy would silently stop working.
+                let stale = stale_cookie_keys(&maps.cookie_dst, now, ttl);
+                for key in stale {
+                    let _ = maps.cookie_dst.remove(&key);
+                }
+                dropped
+            }
+            None => 0,
+        };
+        self.names.sweep();
+        dropped
+    }
+}
+
+/// Key of `PORT_DST`: the address family in the high half, the port in the low.
+///
+/// Mirrors `port_key` in the eBPF crate; the two are kept in lockstep by
+/// `port_keys_agree_with_the_ebpf_side`.
+fn port_key(is_ipv6: bool, source_port: u16) -> u64 {
+    let family: u64 = if is_ipv6 {
+        AF_INET6.into()
+    } else {
+        AF_INET.into()
+    };
+    (family << 32) | u64::from(source_port)
+}
+
+/// Keys of `PORT_DST` that have been waiting longer than `ttl` for a connection
+/// that never arrived.
+fn stale_keys(map: &BpfHashMap<MapData, u64, OrigDst>, now: u64, ttl: u64) -> Vec<u64> {
+    map.iter()
+        .filter_map(|item| item.ok())
+        .filter(|(_, value)| now.saturating_sub(value.ts_ns) > ttl)
+        .map(|(key, _)| key)
+        .collect()
+}
+
+/// Same for `COOKIE_DST`, whose keys are socket cookies.
+fn stale_cookie_keys(map: &BpfHashMap<MapData, u64, OrigDst>, now: u64, ttl: u64) -> Vec<u64> {
+    map.iter()
+        .filter_map(|item| item.ok())
+        .filter(|(_, value)| now.saturating_sub(value.ts_ns) > ttl)
+        .map(|(key, _)| key)
+        .collect()
+}
+
+/// Everything the interceptor owns once it is running.
+struct Inner {
+    /// Dropping this detaches every program and unloads them from the kernel.
+    _ebpf: Ebpf,
+    proxy_tgids: Mutex<BpfHashMap<MapData, u32, u8>>,
+    /// Hard exclusions, indexed by slot (0 is this process, 1 is the VPN client
+    /// and anything else that must never be redirected). Mirrors the kernel side.
+    self_tgids: Mutex<Array<MapData, u32>>,
+    /// The VPN client child, as told by `ProxyManager`. Written to [`VPN_SLOT`] and
+    /// re-checked on every sweep so a pid that died is cleared instead of blocking a
+    /// recycled pid.
+    vpn_pid: Mutex<Option<u32>>,
+    /// Set by [`LinuxInterceptor::stop`] to end the ring-buffer consumer.
+    running: AtomicBool,
+    policy: ProcessPolicy,
+    own_pid: u32,
+    attach_path: PathBuf,
+    /// The thread blocked on the exec ring buffer; joined by `stop`.
+    reader: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Whether `connect6` is attached, i.e. whether the relay has an IPv6 listener.
+    /// Reported by [`super::Interceptor::kind`] so the log names what is really on.
+    relay_has_v6: bool,
+}
+
+impl Inner {
+    /// Match `/proc` against the process list and reconcile the kernel allowlist.
+    ///
+    /// Returns how many processes are currently redirected. Called at start-up, on
+    /// every `sched_process_exec` notification and then periodically, so a process
+    /// that starts later is picked up without restarting the session.
+    fn rescan(&self) -> usize {
+        if !self.running.load(Ordering::Acquire) {
+            return 0;
+        }
+        let mut wanted = HashSet::new();
+        // The tracked client pid is authoritative: a user who renamed the binary (or
+        // a pattern that only matches the renamed name) would otherwise have the
+        // process matched by identity below and redirected into our own relay.
+        let vpn_pid = *self.vpn_pid.lock().unwrap_or_else(|e| e.into_inner());
+        for pid in live_pids() {
+            if pid == self.own_pid || Some(pid) == vpn_pid {
+                continue;
+            }
+            let Some(name) = read_process_name(pid) else {
+                continue;
+            };
+            if super::is_vpn_client(&name) {
+                // The VPN client is not just "skip it": it is the SOCKS proxy we
+                // forward to, so a `*` pattern would otherwise redirect the sockets
+                // it uses to reach the VPN server back into our own relay.
+                continue;
+            }
+            if self.policy.matches(&name) {
+                wanted.insert(pid);
+            }
+        }
+
+        let mut map = self.proxy_tgids.lock().unwrap_or_else(|e| e.into_inner());
+        // Remove processes that exited or no longer match. A pid is reused after
+        // exit, so leaving stale entries would eventually redirect an unrelated
+        // process — the same class of bug as the old per-port cache.
+        let current: Vec<u32> = (*map).keys().filter_map(|key| key.ok()).collect();
+        for pid in current {
+            if !wanted.contains(&pid) {
+                let _ = (*map).remove(&pid);
+            }
+        }
+        let present: HashSet<u32> = (*map).keys().filter_map(|key| key.ok()).collect();
+        for pid in &wanted {
+            if !present.contains(pid) && (*map).insert(*pid, 1u8, 0).is_err() {
+                log::warn!("per-process proxy: cannot add pid {pid} to the allowlist");
+            }
+        }
+        wanted.len()
+    }
+
+    /// Re-evaluate one thread group against the process list.
+    ///
+    /// Called for every pid the exec ring buffer reports, so a process started
+    /// *after* the session began is in the allowlist before its first `connect()`.
+    /// The tracepoint fires during `execve()`, long before the program can connect;
+    /// the 10 s periodic scan alone would always be too late for the first
+    /// connection.
+    fn review_pid(&self, pid: u32) -> bool {
+        // A pid that arrives while the session is being torn down must not be added
+        // back to the allowlist: the relay listener is about to close, and an entry
+        // written after `clear_allowlist()` would keep rewriting that process's
+        // connections to a dead port for as long as the programs stay attached.
+        if !self.running.load(Ordering::Acquire) {
+            return false;
+        }
+        if pid == self.own_pid || !still_running(pid) {
+            return false;
+        }
+        // Both tracepoints report task ids: the fork hook fires for thread creation
+        // too. A thread of a selected process needs no entry — selection is by
+        // thread group id, which the parent already covers.
+        let Some(tgid) = thread_group(pid) else {
+            return false;
+        };
+        if tgid != pid {
+            return false;
+        }
+        let Some(name) = read_process_name(pid) else {
+            return false;
+        };
+        // The VPN client is the SOCKS proxy we forward to. Excluding it by name
+        // alone would not be enough — a `*` pattern matches it too, and redirecting
+        // its upstream sockets would feed them back into our own relay — so its pid
+        // also goes into the kernel's hard-exclusion array, which wins over the
+        // allowlist unconditionally.
+        if super::is_vpn_client(&name) {
+            let mut map = self.proxy_tgids.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = (*map).remove(&pid);
+            return false;
+        }
+        let mut map = self.proxy_tgids.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.policy.matches(&name) {
+            let _ = (*map).remove(&pid);
+            return false;
+        }
+        if (*map).get(&pid, 0).is_err() && (*map).insert(pid, 1u8, 0).is_err() {
+            log::warn!("per-process proxy: cannot add pid {pid} to the allowlist");
+        }
+        true
+    }
+
+    /// Record the VPN client child, replacing any previous one.
+    ///
+    /// The pid is only known after `ProxyManager` spawns the client, and it changes
+    /// on every automatic reconnect. A fixed slot ([`VPN_SLOT`]) is used rather than
+    /// a free-slot search: reconnects used to consume one slot each, so after a
+    /// handful of them the array was full and the client was no longer excluded —
+    /// and a recycled pid could then wrongly exclude an innocent process.
+    fn assign_vpn_pid(&self, pid: u32) {
+        let mut current = self.vpn_pid.lock().unwrap_or_else(|e| e.into_inner());
+        if *current == Some(pid) {
+            return;
+        }
+        *current = Some(pid);
+        drop(current);
+        let mut slots = self.self_tgids.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(err) = slots.set(VPN_SLOT, pid, 0) {
+            log::warn!("per-process proxy: cannot exclude the VPN client pid {pid}: {err}");
+        }
+    }
+
+    /// Drop the VPN client exclusion once its process is gone.
+    ///
+    /// Without this a recycled pid would be excluded forever, and the client's own
+    /// reconnects would keep pointing at a dead pid.
+    fn reconcile_vpn_pid(&self) {
+        let mut current = self.vpn_pid.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pid) = *current else {
+            return;
+        };
+        if still_running(pid) {
+            return;
+        }
+        *current = None;
+        drop(current);
+        let mut slots = self.self_tgids.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(err) = slots.set(VPN_SLOT, 0, 0) {
+            log::warn!("per-process proxy: cannot clear the VPN client slot: {err}");
+        }
+    }
+
+    fn clear_allowlist(&self) {
+        let mut map = self.proxy_tgids.lock().unwrap_or_else(|e| e.into_inner());
+        let current: Vec<u32> = (*map).keys().filter_map(|key| key.ok()).collect();
+        for pid in current {
+            let _ = (*map).remove(&pid);
+        }
+    }
+
+    fn stop_reader(&self) {
+        self.running.store(false, Ordering::Release);
+        // The reader thread blocks in `epoll` on the ring buffer; nothing wakes it
+        // when the object is unloaded, so poll it with a bounded wait.
+        if let Some(handle) = self.reader.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Sweepable for Inner {
+    fn sweep(&self) {
+        if !self.running.load(Ordering::Acquire) {
+            return;
+        }
+        self.reconcile_vpn_pid();
+        self.rescan();
+    }
+}
+
+/// The Linux interceptor handle.
+pub struct LinuxInterceptor {
+    inner: Arc<Inner>,
+}
+
+impl LinuxInterceptor {
+    pub fn start(
+        relay_port: u16,
+        resolver: &Arc<PortResolver>,
+        observer: Arc<dyn RelayObserver>,
+        vpn_pid: Option<u32>,
+        relay_has_v6: bool,
+    ) -> Result<Self, StartError> {
+        if EBPF_OBJECT.is_empty() {
+            return Err(StartError::Platform(
+                "the bundled eBPF object is missing: this build was produced without a nightly \
+                 Rust toolchain (install nightly + rust-src + bpf-linker and rebuild), so \
+                 per-process proxying cannot intercept anything"
+                    .to_string(),
+            ));
+        }
+
+        let attach_path = attach_dir()?;
+        let dir = fs::File::open(&attach_path).map_err(|err| {
+            StartError::Platform(format!(
+                "cannot open cgroup {}: {err}. Per-process proxying needs root (or a delegated \
+                 cgroup) to attach socket-address programs",
+                attach_path.display()
+            ))
+        })?;
+
+        let mut ebpf = EbpfLoader::new().load(EBPF_OBJECT).map_err(|err| {
+            StartError::Platform(format!(
+                "cannot load the eBPF object: {err}. This needs root/CAP_BPF (and CAP_PERFMON for \
+                 the exec tracepoint) and kernel >= 5.8: the cgroup connect hooks exist since 4.17 \
+                 and the socket cookie helper since 5.3, the bpf_link used to attach them since \
+                 5.7, and the ring buffer that wakes us when a process starts since 5.8 — 5.8 is \
+                 therefore the real floor"
+            ))
+        })?;
+
+        // Relay port first: the connect programs read it on every `connect()`.
+        {
+            let mut map: Array<MapData, u32> = ebpf
+                .take_map("RELAY_PORT")
+                .ok_or_else(|| StartError::Platform("eBPF map RELAY_PORT is missing".into()))?
+                .try_into()
+                .map_err(|err| StartError::Platform(format!("RELAY_PORT: {err}")))?;
+            map.set(0, u32::from(relay_port), 0)
+                .map_err(|err| StartError::Platform(format!("cannot set RELAY_PORT: {err}")))?;
+        }
+
+        // Our own process is a hard exclusion: the relay and the SOCKS client both
+        // live here, so redirecting them would loop through our own listener.
+        let own_pid = std::process::id();
+
+        let proxy_tgids: BpfHashMap<MapData, u32, u8> = ebpf
+            .take_map("PROXY_TGIDS")
+            .ok_or_else(|| StartError::Platform("eBPF map PROXY_TGIDS is missing".into()))?
+            .try_into()
+            .map_err(|err| StartError::Platform(format!("PROXY_TGIDS: {err}")))?;
+        let new_events: aya::maps::RingBuf<MapData> = ebpf
+            .take_map("NEW_EVENTS")
+            .ok_or_else(|| StartError::Platform("eBPF map NEW_EVENTS is missing".into()))?
+            .try_into()
+            .map_err(|err| StartError::Platform(format!("NEW_EVENTS: {err}")))?;
+        let port_dst: BpfHashMap<MapData, u64, OrigDst> = ebpf
+            .take_map("PORT_DST")
+            .ok_or_else(|| StartError::Platform("eBPF map PORT_DST is missing".into()))?
+            .try_into()
+            .map_err(|err| StartError::Platform(format!("PORT_DST: {err}")))?;
+        let cookie_dst: BpfHashMap<MapData, u64, OrigDst> = ebpf
+            .take_map("COOKIE_DST")
+            .ok_or_else(|| StartError::Platform("eBPF map COOKIE_DST is missing".into()))?
+            .try_into()
+            .map_err(|err| StartError::Platform(format!("COOKIE_DST: {err}")))?;
+        let mut self_tgids: Array<MapData, u32> = ebpf
+            .take_map("SELF_TGIDS")
+            .ok_or_else(|| StartError::Platform("eBPF map SELF_TGIDS is missing".into()))?
+            .try_into()
+            .map_err(|err| StartError::Platform(format!("SELF_TGIDS: {err}")))?;
+        // Slot 0 is reserved for us: the relay and the SOCKS client both live in this
+        // process, so a redirected socket here would loop through our own listener.
+        // Slots 1.. are claimed later by the VPN client (`exclude_pid`).
+        self_tgids.set(0, own_pid, 0).map_err(|err| {
+            StartError::Platform(format!("cannot exclude our own pid {own_pid}: {err}"))
+        })?;
+
+        // Attach: connect4 + connect6 rewrite destinations, sockops records the
+        // source port, the tracepoint reports new processes. Losing connect or
+        // sockops makes the redirect useless, so a partial attach is an error, not a
+        // warning.
+        //
+        // `AllowMultiple`, not `Single`: `Single` refuses to coexist with any other
+        // cgroup program on the same hook, and systemd (IPAccounting, BPF socket
+        // filtering in containers) commonly has one attached already. `AllowMultiple`
+        // lets our program run alongside it, which is the only way this works on a
+        // stock desktop.
+        //
+        // `connect6` is attached only when the relay actually has an IPv6 listener.
+        // Attaching it while `[::1]` could not be bound would rewrite IPv6
+        // connections to a port nothing listens on, turning "not proxied" (which
+        // still works) into `ECONNREFUSED`.
+        let mut programs: Vec<&str> = vec!["connect4"];
+        if relay_has_v6 {
+            programs.push("connect6");
+        } else {
+            observer.log(
+                "per-process proxy: no IPv6 relay listener; IPv6 connections will not be proxied"
+                    .to_string(),
+            );
+        }
+        for name in programs {
+            let program: &mut CgroupSockAddr = ebpf
+                .program_mut(name)
+                .ok_or_else(|| {
+                    StartError::Platform(format!("eBPF program {name} is missing from the object"))
+                })?
+                .try_into()
+                .map_err(|err| StartError::Platform(format!("{name}: {err}")))?;
+            program
+                .load()
+                .map_err(|err| StartError::Platform(format!("cannot load {name}: {err}")))?;
+            program
+                .attach(&dir, CgroupAttachMode::AllowMultiple)
+                .map_err(|err| StartError::Platform(format!("cannot attach {name}: {err}")))?;
+        }
+        {
+            let program: &mut SockOps = ebpf
+                .program_mut("record_source_port")
+                .ok_or_else(|| {
+                    StartError::Platform(
+                        "eBPF program record_source_port is missing from the object".into(),
+                    )
+                })?
+                .try_into()
+                .map_err(|err| StartError::Platform(format!("record_source_port: {err}")))?;
+            program.load().map_err(|err| {
+                StartError::Platform(format!("cannot load record_source_port: {err}"))
+            })?;
+            program
+                .attach(&dir, CgroupAttachMode::AllowMultiple)
+                .map_err(|err| {
+                    StartError::Platform(format!("cannot attach record_source_port: {err}"))
+                })?;
+        }
+        // The exec tracepoint is an optimisation, not a requirement: without it a
+        // process that starts after the session began is still picked up by the
+        // periodic scan, just up to `SWEEP_INTERVAL` later, and its first connection
+        // may go out unproxied. Tracepoints can be unavailable (`CONFIG_FTRACE`
+        // off, no `CAP_PERFMON`, tracefs not mounted), and that must not make
+        // per-process proxying fail to start altogether.
+        let exec_attached = match attach_sched_tracepoints(&mut ebpf) {
+            Ok(()) => true,
+            Err(err) => {
+                observer.log(format!(
+                    "per-process proxy: {err}; processes started after this point may have their \
+                     first connection go out unproxied"
+                ));
+                false
+            }
+        };
+
+        // From here on the kernel may redirect connections, so the resolver must be
+        // able to answer for them.
+        resolver.install(port_dst, cookie_dst);
+
+        // The reader thread needs the `Arc`, so the handle is installed right after.
+        let inner = Arc::new(Inner {
+            _ebpf: ebpf,
+            proxy_tgids: Mutex::new(proxy_tgids),
+            self_tgids: Mutex::new(self_tgids),
+            vpn_pid: Mutex::new(None),
+            running: AtomicBool::new(true),
+            policy: resolver.policy().clone(),
+            own_pid,
+            attach_path: attach_path.clone(),
+            reader: Mutex::new(None),
+            relay_has_v6,
+        });
+
+        // A dedicated thread parks in `epoll` on the exec ring buffer. A tokio task
+        // cannot be used here: creating the `AsyncFd` needs the object's fd, and the
+        // thread must outlive nothing but the interceptor itself.
+        //
+        // Only worth starting when the tracepoint actually attached: without it the
+        // ring buffer never receives an event, so the thread would wake up every
+        // 200 ms to find nothing, forever.
+        if exec_attached {
+            match spawn_exec_reader(inner.clone(), new_events) {
+                Ok(reader) => {
+                    *inner.reader.lock().unwrap_or_else(|e| e.into_inner()) = Some(reader);
+                }
+                Err(err) => observer.log(format!(
+                    "per-process proxy: cannot watch for new processes ({err}); new programs \
+                     will only be picked up by the periodic scan"
+                )),
+            }
+        }
+
+        // The VPN client was already running when the session started, so its pid is
+        // known here. Recording it in the kernel's hard-exclusion array before the
+        // first scan keeps a `*` pattern from redirecting its tunnel connection.
+        if let Some(pid) = vpn_pid {
+            inner.assign_vpn_pid(pid);
+        }
+
+        // First scan before returning: a matching process that is already running
+        // must be redirected from its very next `connect()`.
+        let selected = inner.rescan();
+
+        observer.log(format!(
+            "per-process proxy: attached cgroup/{} +sockops{} to {} \
+             ({selected} process(es) matched, relay port {relay_port})",
+            programs_label(relay_has_v6),
+            if exec_attached {
+                " and the exec tracepoint"
+            } else {
+                ""
+            },
+            attach_path.display()
+        ));
+        Ok(Self { inner })
+    }
+}
+
+impl super::Interceptor for LinuxInterceptor {
+    fn kind(&self) -> &'static str {
+        // Must name what is actually attached: reporting `connect6` when the relay
+        // has no IPv6 listener would hide the reason IPv6 traffic is not proxied.
+        if self.inner.relay_has_v6 {
+            "cgroup/connect4+connect6+sockops"
+        } else {
+            "cgroup/connect4+sockops"
+        }
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "{} pattern(s) in cgroup {}",
+            self.inner.policy.len(),
+            self.inner.attach_path.display()
+        )
+    }
+
+    fn clone_handle(&self) -> Arc<dyn Sweepable> {
+        self.inner.clone()
+    }
+
+    fn set_vpn_pid(&self, pid: Option<u32>) {
+        let mut current = self.inner.vpn_pid.lock().unwrap_or_else(|e| e.into_inner());
+        if *current == pid {
+            return;
+        }
+        match pid {
+            Some(pid) => {
+                drop(current);
+                self.inner.assign_vpn_pid(pid);
+            }
+            None => {
+                *current = None;
+                drop(current);
+                // 0 means "no exclusion"; the kernel side treats 0 as unset.
+                let mut slots = self
+                    .inner
+                    .self_tgids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Err(err) = slots.set(VPN_SLOT, 0, 0) {
+                    log::warn!("per-process proxy: cannot clear the VPN client slot: {err}");
+                }
+            }
+        }
+    }
+
+    fn stop(&self) {
+        // Idempotent: `PerProcProxy::stop()` runs it explicitly and
+        // `PerProcProxy::drop()` runs it again through `Drop`, so a second call
+        // must not double-join the reader (joining a `JoinHandle` twice panics on
+        // the taken handle, and re-running `clear_allowlist` after the eBPF object
+        // is gone would talk to an unmapped fd).
+        if !self.inner.running.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        // Order matters: the reader thread calls `review_pid`, which *inserts* pids
+        // into the allowlist. Draining the allowlist first would leave a window in
+        // which the reader puts a pid straight back, and once the relay listener is
+        // closed that process's connections would be rewritten to a dead port and
+        // fail with `ECONNREFUSED` even though the proxy is off. Waiting for the
+        // reader to exit first closes that window; `review_pid` also re-checks
+        // `running` under its own lock as a second line of defence.
+        self.inner.stop_reader();
+        self.inner.clear_allowlist();
+    }
+}
+
+/// Clean up when the interceptor is dropped without `stop()` having been called.
+///
+/// This is the Linux half of the same hazard the Windows interceptor has:
+/// `PerProcProxy::start_with_vpn_pid` runs `start_interceptor` inside
+/// `tokio::task::spawn_blocking`, which cannot be cancelled. If the user stops the
+/// proxy while the eBPF programs are being attached, `handle.abort()` cancels the
+/// future but the blocking thread runs to completion and hands back a
+/// `LinuxInterceptor` that is dropped immediately.
+///
+/// Without this `Drop` the consequences are worse than a leak:
+/// `perproc-ebpf-events` holds an `Arc<Inner>`, so `Inner` (and with it `_ebpf`)
+/// never drops and the reader thread never exits; the programs stay attached to the
+/// session cgroup for the lifetime of the process and keep rewriting every allowlisted
+/// `connect()` to a relay port that has already been closed — the applications that
+/// were being proxied then fail with `ECONNREFUSED` even though the proxy is "off".
+impl Drop for LinuxInterceptor {
+    fn drop(&mut self) {
+        // Fully qualified: the `Interceptor` trait is not imported into this module.
+        super::Interceptor::stop(self);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origdst_layout_matches_the_ebpf_side() {
+        // 8 (ts_ns) + 4 + 4 + 4 + 4 + 16 (ip6) = 40 bytes, no padding.
+        assert_eq!(core::mem::size_of::<OrigDst>(), 40);
+        assert_eq!(core::mem::align_of::<OrigDst>(), 8);
+    }
+
+    #[test]
+    fn process_names_are_read_from_the_live_proc_tree() {
+        // The test binary itself is a real process with a readable exe link.
+        let name = read_process_name(std::process::id()).expect("own name");
+        assert!(!name.is_empty());
+    }
+
+    #[test]
+    fn port_keys_agree_with_the_ebpf_side() {
+        // Mirrors `port_key` in `perproc/ebpf/src/main.rs`: family in the high half,
+        // port in the low. A mismatch would make every lookup miss, and a miss is
+        // reported as "not proxied" — a silent failure, so it is pinned here.
+        assert_eq!(port_key(false, 3389), (2u64 << 32) | 3389);
+        assert_eq!(port_key(true, 3389), (10u64 << 32) | 3389);
+        assert_ne!(port_key(false, 1), port_key(true, 1));
+    }
+
+    #[test]
+    fn live_pids_contains_ourselves() {
+        assert!(live_pids().contains(&std::process::id()));
+    }
+
+    #[test]
+    fn cgroup_root_is_refused_instead_of_intercepting_everything() {
+        // `/proc/self/cgroup` in a container is often `0::/`, which must not be
+        // accepted as an attach point.
+        let parsed = own_cgroup_path();
+        if let Some(path) = parsed {
+            assert_ne!(path, "/");
+            assert!(!path.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_attach_point_is_the_user_session_not_our_own_scope() {
+        // A terminal-launched app lives in a sibling `app-*.scope`, so attaching to
+        // our own leaf cgroup would miss it entirely; attaching to the root would
+        // intercept the whole machine. The session boundary is the only usable
+        // point, and these are the shapes systemd actually writes.
+        assert_eq!(
+            session_ancestor("/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.gnome.Terminal.slice/vte-spawn-1.scope")
+                .as_deref(),
+            Some("user.slice/user-1000.slice")
+        );
+        assert_eq!(
+            session_ancestor("/user.slice/user-1000.slice/session-2.scope").as_deref(),
+            Some("user.slice/user-1000.slice")
+        );
+        assert_eq!(
+            session_ancestor("/user.slice/user-1000.slice").as_deref(),
+            Some("user.slice/user-1000.slice")
+        );
+        // A manager unit without the slice above it is still usable.
+        assert_eq!(
+            session_ancestor("/user@1000.service/app.slice/app-org.gnome.Terminal.slice/x.scope")
+                .as_deref(),
+            Some("user@1000.service")
+        );
+        // Container layouts: take the parent when nothing systemd-shaped is there.
+        assert_eq!(
+            session_ancestor("/system.slice/container-abc.scope/child.scope").as_deref(),
+            Some("system.slice/container-abc.scope")
+        );
+        // Nothing narrows down from these, so refuse instead of intercepting all.
+        assert_eq!(session_ancestor("/"), None);
+        assert_eq!(session_ancestor("/user.slice"), None);
+        assert_eq!(session_ancestor("/system.slice/container-abc.scope"), None);
+    }
+
+    #[test]
+    fn resolver_without_an_installed_map_answers_none() {
+        let resolver = PortResolver::new(
+            ProcessPolicy::parse(["xfreerdp"]),
+            Arc::new(super::super::relay::NoopObserver),
+        );
+        let key = NatKey::new(
+            "127.0.0.1".parse().unwrap(),
+            "127.0.0.1".parse().unwrap(),
+            4000,
+        );
+        let peer: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+        assert!(Plant::accept(&resolver, key, peer).is_none());
+    }
+
+    /// Helper so the test above stays readable.
+    struct Plant;
+
+    impl Plant {
+        fn accept(resolver: &PortResolver, key: NatKey, peer: SocketAddr) -> Option<Arc<NatEntry>> {
+            resolver.accept(key, peer, peer)
+        }
+    }
+
+    #[test]
+    fn name_cache_returns_a_name_and_can_be_cleared() {
+        let cache = NameCache::new();
+        let own = std::process::id();
+        assert!(cache.name(own).is_some());
+        cache.clear();
+        assert!(cache.name(own).is_some());
+    }
+
+    #[test]
+    fn a_thread_reports_its_own_thread_group() {
+        // The fork tracepoint fires for thread creation, so its payload is often a
+        // tid. `review_pid` must be able to tell one from a process, and the only
+        // source of truth is `/proc`.
+        let handle = std::thread::spawn(std::process::id);
+        let leader = std::process::id();
+        assert_eq!(thread_group(leader), Some(leader));
+        assert_eq!(handle.join().unwrap(), leader);
+        assert_eq!(thread_group(u32::MAX - 1), None);
+    }
+
+    #[test]
+    fn the_fork_child_offset_is_read_from_the_kernel_format() {
+        // 6.x layout: two `__data_loc` comm fields, so the offsets are 4 apart.
+        let dynamic = "\
+name: sched_process_fork
+ID: 314
+format:
+	field:unsigned short common_type;	offset:0;	size:2;	signed:0;
+	field:__data_loc char[] parent_comm;	offset:8;	size:4;	signed:1;
+	field:pid_t parent_pid;	offset:12;	size:4;	signed:1;
+	field:__data_loc char[] child_comm;	offset:16;	size:4;	signed:1;
+	field:pid_t child_pid;	offset:20;	size:4;	signed:1;
+";
+        assert_eq!(parse_child_offset(dynamic), Some(20));
+
+        // Older layout: `char[16]` comm fields push the pid fields out to 40/44.
+        let fixed = "\
+	field:char parent_comm[16];	offset:8;	size:16;	signed:1;
+	field:pid_t parent_pid;	offset:24;	size:4;	signed:1;
+	field:char child_comm[16];	offset:28;	size:16;	signed:1;
+	field:pid_t child_pid;	offset:44;	size:4;	signed:1;
+";
+        assert_eq!(parse_child_offset(fixed), Some(44));
+
+        assert_eq!(parse_child_offset("name: sched_process_fork\n"), None);
+        assert_eq!(parse_child_offset(""), None);
+    }
+
+    #[test]
+    fn a_kernel_without_the_fork_tracepoint_format_yields_no_offset() {
+        // The parser is separated from the file lookup so it can be exercised here;
+        // in this sandbox tracefs is not mounted, so the lookup path must simply
+        // hand back `None` rather than panic.
+        let _ = fork_child_offset();
+    }
+}

@@ -6,7 +6,7 @@ use crate::backend::proxy::captcha::{
 use crate::backend::proxy::logs::{
     classify_prompt, consume_stream, is_route_added, is_vpn_started, DetectedPrompt,
 };
-use crate::backend::proxy::proxybridge::{self, is_active as pb_is_active, ProxyBridge};
+use crate::backend::proxy::perproc::{self, is_active as perproc_is_active, PerProcProxy};
 use crate::backend::proxy::readiness::{check_tcp_connect, readiness_dial_address};
 use crate::backend::proxy::retry::{
     default_jitter, format_retry_delay, next_retry_delay, JitterFn, DEFAULT_RETRY_BASE_DELAY,
@@ -16,7 +16,7 @@ use rand::Rng;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin};
@@ -201,9 +201,11 @@ struct State {
     delayed_eip: Option<JoinHandle<()>>,
     retry_handle: Option<JoinHandle<()>>,
     readiness_handle: Option<JoinHandle<()>>,
-    proxybridge: Option<ProxyBridge>,
-    proxybridge_started: bool,
-    proxybridge_handle: Option<JoinHandle<()>>,
+    /// The running per-process proxy session, if one was started.
+    process_proxy: Option<PerProcProxy>,
+    /// Handle of the task that starts the per-process proxy, so a stop can
+    /// abort a start that is still in flight.
+    process_proxy_handle: Option<JoinHandle<()>>,
 }
 
 impl State {
@@ -228,9 +230,8 @@ impl State {
             delayed_eip: None,
             retry_handle: None,
             readiness_handle: None,
-            proxybridge: None,
-            proxybridge_started: false,
-            proxybridge_handle: None,
+            process_proxy: None,
+            process_proxy_handle: None,
         }
     }
 
@@ -369,20 +370,28 @@ impl ProxyManager {
         }
         options.validate().map_err(StartError::Validation)?;
 
-        // TUN mode or ProxyBridge integration require administrator privileges.
-        #[cfg(target_os = "windows")]
-        if (options.tun_mode || pb_is_active(&options))
+        // TUN mode and per-process proxying both need privileged kernel access:
+        // a WinDivert handle on Windows, BPF program attachment on Linux.
+        // `perproc_is_active` already folds in platform support, so a macOS or
+        // ARM64-Windows build never asks for administrator rights it cannot use.
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        if (options.tun_mode || perproc_is_active(&options))
             && !crate::backend::platform::is_process_elevated()
         {
             return Err(StartError::NeedsElevation);
         }
 
-        // On Linux, check for root if ProxyBridge is active.
-        #[cfg(target_os = "linux")]
-        if (options.tun_mode || pb_is_active(&options))
-            && !crate::backend::platform::is_process_elevated()
-        {
-            return Err(StartError::NeedsElevation);
+        // The user asked for per-process proxying on a platform that has no
+        // interceptor: say so once instead of silently running without it.
+        #[cfg(not(any(
+            target_os = "linux",
+            all(target_os = "windows", target_arch = "x86_64")
+        )))]
+        if perproc::is_requested(&options) {
+            log::warn!(
+                "per-process proxy requested but unavailable: {}",
+                perproc::unsupported_message()
+            );
         }
 
         // Acquire session_active and bump generation atomically.
@@ -425,7 +434,7 @@ impl ProxyManager {
     }
 
     fn cleanup_failed_start(&self, generation: u64) {
-        let (pb, pb_handle, pb_started) = {
+        let (proxy, proxy_handle) = {
             let mut state = self.inner.state.lock().expect("state mutex poisoned");
             // Only tear the session down if it still belongs to this start
             // attempt: a concurrent start() (or a retry) may have taken over
@@ -437,15 +446,15 @@ impl ProxyManager {
             state.awaiting = None;
             state.cancel_captcha_poll();
             state.child_pid = None;
+            sync_vpn_pid(&state);
             state.stdin_tx = None;
             state.stop_tx = None;
             (
-                state.proxybridge.take(),
-                state.proxybridge_handle.take(),
-                std::mem::take(&mut state.proxybridge_started),
+                state.process_proxy.take(),
+                state.process_proxy_handle.take(),
             )
         };
-        stop_proxybridge(pb, pb_handle, pb_started);
+        stop_process_proxy(proxy, proxy_handle);
         self.inner.emit_state(ProxyState::Stopped, None);
     }
 
@@ -501,6 +510,9 @@ impl ProxyManager {
                 return Err(StartError::SessionStopped);
             }
             state.child_pid = pid;
+            // Before the child can send its first packet: this is the earliest
+            // point the pid is known, and a reconnect happens exactly here.
+            sync_vpn_pid(&state);
             state.stdin_tx = Some(stdin_tx);
             state.stop_tx = Some(stop_tx);
         }
@@ -530,9 +542,8 @@ impl ProxyManager {
             retry_handle,
             readiness_handle,
             delayed_eip,
-            pb,
-            pb_handle,
-            pb_started,
+            proxy,
+            proxy_handle,
             child_pid_present,
         ) = {
             let mut state = self.inner.state.lock().expect("state mutex poisoned");
@@ -548,16 +559,15 @@ impl ProxyManager {
                 state.retry_handle.take(),
                 state.readiness_handle.take(),
                 state.delayed_eip.take(),
-                state.proxybridge.take(),
-                state.proxybridge_handle.take(),
-                std::mem::take(&mut state.proxybridge_started),
+                state.process_proxy.take(),
+                state.process_proxy_handle.take(),
                 state.child_pid.is_some(),
             )
         };
 
-        // Stop ProxyBridge first (before zju-connect) so kernel-level
+        // Stop the per-process proxy first (before zju-connect) so kernel-level
         // interception is lifted while the SOCKS proxy is still alive.
-        stop_proxybridge(pb, pb_handle, pb_started);
+        stop_process_proxy(proxy, proxy_handle);
 
         if let Some(handle) = retry_handle {
             handle.abort();
@@ -760,6 +770,7 @@ async fn supervise_child(
     {
         let mut state = inner.state.lock().expect("state mutex poisoned");
         state.child_pid = None;
+        sync_vpn_pid(&state);
         state.stdin_tx = None;
         state.stop_tx = None;
         // captcha polling cleanup is left to handle_process_exit, which knows
@@ -935,7 +946,7 @@ fn should_continue_ready_wait(inner: &Arc<Inner>, generation: u64) -> bool {
 }
 
 fn mark_ready(inner: Arc<Inner>, generation: u64) {
-    let (should_open_eip, should_start_pb, pb_options) = {
+    let (should_open_eip, should_start_process_proxy, proxy_options) = {
         let mut state = inner.state.lock().expect("state mutex poisoned");
         if generation != state.retry_generation || !state.session_active || state.ready {
             return;
@@ -945,7 +956,7 @@ fn mark_ready(inner: Arc<Inner>, generation: u64) {
         state.retry_attempt = 0;
         (
             state.eip_options.eip_auto_open && !state.eip_opened,
-            pb_is_active(&state.eip_options),
+            perproc_is_active(&state.eip_options),
             state.eip_options.clone(),
         )
     };
@@ -953,8 +964,8 @@ fn mark_ready(inner: Arc<Inner>, generation: u64) {
     if should_open_eip {
         schedule_delayed_eip_open(inner.clone(), generation);
     }
-    if should_start_pb {
-        start_proxybridge(inner, pb_options);
+    if should_start_process_proxy {
+        start_process_proxy(inner, proxy_options);
     }
 }
 
@@ -1205,106 +1216,284 @@ async fn run_retry_attempt(inner: Arc<Inner>, generation: u64) {
     }
 }
 
-// ── ProxyBridge integration ────────────────────────────────────────────
+// ── per-process proxy integration ──────────────────────────────────────
 
-/// Stop ProxyBridge (if started) and abort its log-forwarding task.
-/// Takes the resources out of `State` first so it can be called without
-/// holding the state lock (the library's `Stop` may take a moment).
-fn stop_proxybridge(pb: Option<ProxyBridge>, pb_handle: Option<JoinHandle<()>>, pb_started: bool) {
-    if pb_started {
-        if let Some(pb) = pb {
-            // PB's Stop tears down iptables / WinDivert rules and may block for
-            // a moment; we're on the tokio runtime here, so park the current
-            // task on a blocking thread instead of tying up a worker.
-            tokio::task::block_in_place(|| pb.stop());
-        }
-    }
-    if let Some(handle) = pb_handle {
-        handle.abort();
+/// Run a blocking teardown from async context.
+///
+/// Tearing down an interceptor blocks for a moment (WinDivert shutdown + thread
+/// joins, BPF program unload), so `block_in_place` is the right tool on the
+/// multi-threaded runtime the app uses. It *panics* on a `current_thread`
+/// runtime (unit tests, potential embedders), so check the flavour first and fall
+/// back to stopping inline there.
+fn stop_proxy_blocking(proxy: PerProcProxy) {
+    // `Handle::current()` panics when there is no runtime on the current thread —
+    // `cleanup_failed_start` and the elevate path can be reached that way, and a
+    // panic during teardown would leak the relay listener and the WinDivert threads.
+    let multi_thread = Handle::try_current()
+        .map(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        .unwrap_or(false);
+    if multi_thread {
+        tokio::task::block_in_place(|| proxy.stop());
+    } else {
+        // No runtime, or a current-thread one where `block_in_place` would panic.
+        proxy.stop();
     }
 }
 
-/// Start ProxyBridge (in-process library binding). Called once zju-connect
-/// has reached the "ready" state.
+/// Point the interceptor's exclusion at the current child pid.
 ///
-/// Idempotent: on reconnects the bridge keeps running (the SOCKS proxy
-/// address does not change between retries), so this is a no-op when the
-/// bridge is already started. Changing rules requires a full stop/start
-/// cycle, which tears the bridge down in `stop()`.
-fn start_proxybridge(inner: Arc<Inner>, options: LaunchOptions) {
-    {
-        let state = inner.state.lock().expect("state mutex poisoned");
-        if state.proxybridge_started {
-            return;
-        }
+/// The VPN client must never be proxied: it connects to the gateway to build the
+/// tunnel, and reflecting that connection into our relay deadlocks it — the relay
+/// forwards to a SOCKS listener that only exists once the tunnel is up. So the
+/// exclusion has to be updated the moment `child_pid` changes, not when the tunnel
+/// becomes ready: on an automatic reconnect the new client starts dialling immediately,
+/// while `mark_ready()` (which is where this used to be updated) only fires after the
+/// tunnel is up. That ordering made a reconnect with a `*` pattern a permanent loop.
+///
+/// Called with the state lock held; the interceptor only touches its own pid slot.
+fn sync_vpn_pid(state: &State) {
+    if let Some(proxy) = state.process_proxy.as_ref() {
+        proxy.set_vpn_pid(state.child_pid);
     }
+}
 
-    let app_dir = inner.app_dir.clone();
-    let pb_path =
-        proxybridge::find_proxybridge_library(options.proxybridge_path.as_deref(), &app_dir);
+/// Stop the per-process proxy (if started) and abort its start task.
+///
+/// The resources are taken out of `State` by the caller first, so this runs
+/// without the state lock: tearing down an interceptor can block for a moment
+/// (WinDivert shutdown, BPF program unload).
+fn stop_process_proxy(proxy: Option<PerProcProxy>, handle: Option<JoinHandle<()>>) {
+    if let Some(handle) = handle {
+        handle.abort();
+    }
+    if let Some(proxy) = proxy {
+        stop_proxy_blocking(proxy);
+    }
+}
 
-    // Log forwarding channel: the C callback runs on ProxyBridge's internal
-    // threads, so it only hands lines to an unbounded sender; a tokio task
-    // forwards them into our log stream.
-    let (log_tx, mut log_rx) = mpsc::unbounded_channel::<String>();
-    let inner_for_logs = inner.clone();
-    let log_handle = inner.runtime.spawn(async move {
-        while let Some(line) = log_rx.recv().await {
-            inner_for_logs.emit_log(format!("[proxybridge] {line}"));
-        }
-    });
-
-    // dlopen / driver setup / Start can all block for a while; keep them off
-    // the async worker threads.
-    let pb = match tokio::task::block_in_place(|| {
-        proxybridge::ProxyBridge::load(pb_path.as_deref(), log_tx)
-    }) {
-        Ok(pb) => pb,
-        Err(e) => {
-            log_handle.abort();
-            let hint = proxybridge::install_hint();
-            inner.emit_log(format!(
-                "[proxybridge] failed to load ProxyBridge library: {e} {hint}"
-            ));
-            return;
-        }
-    };
-
-    // Make sure the WinDivert kernel driver is available before starting
-    // interception (Windows only; no-op elsewhere).
-    #[cfg(target_os = "windows")]
-    if let Err(e) = tokio::task::block_in_place(|| {
-        crate::backend::proxy::windivert::ensure_windivert_driver(&app_dir)
-    }) {
-        log_handle.abort();
-        let hint = proxybridge::install_hint();
+/// Start the per-process proxy. Called once zju-connect reports ready, because
+/// until then there is no SOCKS5 listener to forward to.
+///
+/// Idempotent: on auto-reconnects the SOCKS address does not change, so a
+/// running session is left alone. Changing the process list needs a full
+/// stop/start cycle, which tears everything down in `stop()`.
+fn start_process_proxy(inner: Arc<Inner>, options: LaunchOptions) {
+    let Some(socks_bind) = parse_socks_bind(&options.socks_bind) else {
         inner.emit_log(format!(
-            "[proxybridge] WinDivert driver unavailable: {e} {hint}"
+            "[perproc] cannot start: socks-bind {:?} is not a usable address",
+            options.socks_bind
         ));
         return;
-    }
+    };
 
-    if let Err(e) = tokio::task::block_in_place(|| pb.start(&options)) {
-        log_handle.abort();
-        inner.emit_log(format!("[proxybridge] failed to start: {e}"));
+    let policy = perproc::ProcessPolicy::parse(options.process_proxy_processes.clone());
+    let observer = Arc::new(ManagerObserver::new(inner.clone()));
+    let app_dir = inner.app_dir.clone();
+
+    // Everything below happens under one lock acquisition. The idempotence check,
+    // the generation capture and storing the handle must be atomic with respect to
+    // a concurrent `stop()`: if `stop()` ran between the check and the store it
+    // would take `None` out of the slot, miss the abort, and leave a proxy running
+    // in a session that is already gone — the listener, both WinDivert threads and
+    // the attached BPF programs would survive until process exit.
+    let mut state = inner.state.lock().expect("state mutex poisoned");
+    // A handle whose task already finished must not block a retry: the task clears
+    // the slot itself, but it can finish before we store the handle, which would
+    // otherwise leave a dead handle behind and keep a failed start from being
+    // retried after the next reconnect.
+    let starting = state
+        .process_proxy_handle
+        .as_ref()
+        .is_some_and(|handle| !handle.is_finished());
+    if let Some(proxy) = state.process_proxy.as_ref() {
+        // Already running. A reconnect replaced the VPN client without changing the
+        // SOCKS address, so the proxy keeps running — but the exclusion must follow
+        // the new pid, or the client's own tunnel connection would be proxied on the
+        // next attempt.
+        proxy.set_vpn_pid(state.child_pid);
         return;
     }
+    if starting || !state.session_active {
+        return;
+    }
+    let generation = state.retry_generation;
+    // The VPN client's pid is registered right here, under the same lock, because it
+    // is the only process that must never be proxied: it is the SOCKS server this
+    // proxy forwards to, and it also dials the gateway directly to build the tunnel.
+    let vpn_pid = state.child_pid;
 
-    {
-        let mut state = inner.state.lock().expect("state mutex poisoned");
-        // A concurrent stop() may have ended the session while we were
-        // loading; tear the bridge down again in that case.
-        if !state.session_active {
+    let inner_for_task = inner.clone();
+    let handle = inner.runtime.spawn(async move {
+        let result = PerProcProxy::start_with_vpn_pid(
+            socks_bind,
+            app_dir,
+            policy,
+            observer.clone(),
+            vpn_pid,
+        )
+        .await;
+
+        let mut state = inner_for_task.state.lock().expect("state mutex poisoned");
+        // A concurrent stop() (or a newer start) may have ended the session while
+        // we were setting up; install nothing into a dead session and tear the
+        // fresh proxy down again instead of leaking its listener.
+        if !state.session_active || state.retry_generation != generation {
             drop(state);
-            tokio::task::block_in_place(|| pb.stop());
-            log_handle.abort();
+            if let Ok(proxy) = result {
+                stop_proxy_blocking(proxy);
+            }
+            // The session that owns the handle slot is gone; clearing only our own
+            // slot keeps a newer session's handle intact.
+            let mut state = inner_for_task.state.lock().expect("state mutex poisoned");
+            if state.retry_generation == generation {
+                state.process_proxy_handle = None;
+            }
             return;
         }
-        state.proxybridge = Some(pb);
-        state.proxybridge_started = true;
-        state.proxybridge_handle = Some(log_handle);
+
+        match result {
+            Ok(proxy) => {
+                inner_for_task.emit_log(format!(
+                    "[perproc] started: {} via {} (relay port {})",
+                    proxy.describe(),
+                    proxy.kind(),
+                    proxy.port()
+                ));
+                // The child may have been restarted while we were starting up (the
+                // whole attach runs on a blocking thread), so re-sync instead of
+                // trusting the pid captured before the spawn.
+                proxy.set_vpn_pid(state.child_pid);
+                state.process_proxy = Some(proxy);
+            }
+            Err(err) => {
+                inner_for_task.emit_log(format!("[perproc] failed to start: {err}"));
+            }
+        }
+        state.process_proxy_handle = None;
+    });
+    state.process_proxy_handle = Some(handle);
+}
+
+/// Parse the `socks-bind` setting into the address the relay forwards to.
+///
+/// `zju-connect -socks-bind` takes `ip:port`, so an IP literal is the only form
+/// that can appear here; anything else is reported instead of guessed at.
+///
+/// An unspecified address is normalised to loopback: `0.0.0.0:1080` is a bind
+/// address, and connecting a client to it fails on Windows with
+/// `WSAEADDRNOTAVAIL (10049)`. `src/backend/proxy/readiness.rs` already does the
+/// same for the readiness probe; both paths must agree or the dial succeeds while
+/// the proxied connections fail.
+fn parse_socks_bind(text: &str) -> Option<std::net::SocketAddr> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    inner.emit_log("[proxybridge] started".to_string());
+    let addr = if let Ok(addr) = trimmed.parse::<std::net::SocketAddr>() {
+        addr
+    } else {
+        trimmed.rsplit_once(':').and_then(|(host, port)| {
+            let ip: std::net::IpAddr = host.trim_matches(['[', ']']).parse().ok()?;
+            let port: u16 = port.parse().ok()?;
+            Some(std::net::SocketAddr::new(ip, port))
+        })?
+    };
+    Some(normalize_dial_address(addr))
+}
+
+fn normalize_dial_address(addr: std::net::SocketAddr) -> std::net::SocketAddr {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    if !addr.ip().is_unspecified() {
+        return addr;
+    }
+    let loopback = if addr.is_ipv4() {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        IpAddr::V6(Ipv6Addr::LOCALHOST)
+    };
+    std::net::SocketAddr::new(loopback, addr.port())
+}
+
+/// Bridges relay/flow events into the log stream.
+struct ManagerObserver {
+    inner: Arc<Inner>,
+    /// Last time a refused connection was reported, plus how many were hidden
+    /// since then. The relay listens on every interface on Windows, so a port
+    /// scanner or a security product can produce these in bursts; the UI would
+    /// otherwise flood its 4000-line log buffer.
+    refusals: Mutex<RefusalLog>,
+}
+
+#[derive(Default)]
+struct RefusalLog {
+    last: Option<Instant>,
+    suppressed: u32,
+}
+
+impl ManagerObserver {
+    fn new(inner: Arc<Inner>) -> Self {
+        Self {
+            inner,
+            refusals: Mutex::new(RefusalLog::default()),
+        }
+    }
+}
+
+impl perproc::relay::RelayObserver for ManagerObserver {
+    fn flow_opened(&self, entry: &perproc::relay::NatEntry) {
+        self.inner.emit_log(format!(
+            "[perproc] {} -> {} (proxied)",
+            entry.process_name(),
+            entry.target
+        ));
+    }
+
+    fn flow_failed(&self, entry: &perproc::relay::NatEntry, error: &perproc::socks5::SocksError) {
+        self.inner.emit_log(format!(
+            "[perproc] {} -> {} failed: {error}",
+            entry.process_name(),
+            entry.target
+        ));
+    }
+
+    fn flow_closed(&self, entry: &perproc::relay::NatEntry, up: u64, down: u64) {
+        log::debug!(
+            "per-process proxy: {} -> {} closed after {up} B up / {down} B down",
+            entry.process_name(),
+            entry.target
+        );
+    }
+
+    fn flow_refused(&self, local: std::net::SocketAddr, peer: std::net::SocketAddr) {
+        // At most one line per interval; everything dropped in between is counted
+        // and reported on the next line so nothing is silently lost.
+        const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(30);
+        let suppressed = {
+            let mut state = self.refusals.lock().unwrap_or_else(|e| e.into_inner());
+            let due = state
+                .last
+                .is_none_or(|last| last.elapsed() >= REFUSAL_LOG_INTERVAL);
+            if !due {
+                state.suppressed = state.suppressed.saturating_add(1);
+                return;
+            }
+            state.last = Some(Instant::now());
+            std::mem::take(&mut state.suppressed)
+        };
+        let hidden = if suppressed == 0 {
+            String::new()
+        } else {
+            format!(" ({suppressed} more in the last {REFUSAL_LOG_INTERVAL:?} not shown)")
+        };
+        self.inner.emit_log(format!(
+            "[perproc] refused a connection from {peer} to {local}: no redirect entry (this is \
+             usually another program probing the relay port){hidden}"
+        ));
+    }
+
+    fn log(&self, line: String) {
+        self.inner.emit_log(format!("[perproc] {line}"));
+    }
 }
 
 #[cfg(test)]
@@ -1432,6 +1621,40 @@ mod tests {
             ExitAction::EmitStopped
         ));
         assert!(!state.eip_opened);
+    }
+
+    #[test]
+    fn socks_bind_wildcard_is_normalised_to_loopback() {
+        // `0.0.0.0:1080` is what zju-connect is *told to bind*, not an address a
+        // client can connect to: Windows rejects it with WSAEADDRNOTAVAIL (10049).
+        assert_eq!(
+            parse_socks_bind("0.0.0.0:1080"),
+            Some(std::net::SocketAddr::from(([127, 0, 0, 1], 1080)))
+        );
+        assert_eq!(
+            parse_socks_bind("[::]:1080"),
+            Some("[::1]:1080".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn socks_bind_keeps_concrete_addresses_and_rejects_junk() {
+        assert_eq!(
+            parse_socks_bind("127.0.0.1:1080"),
+            Some(std::net::SocketAddr::from(([127, 0, 0, 1], 1080)))
+        );
+        assert_eq!(
+            parse_socks_bind("192.168.1.5:8888"),
+            Some(std::net::SocketAddr::from(([192, 168, 1, 5], 8888)))
+        );
+        assert_eq!(
+            parse_socks_bind("[::1]:1080"),
+            Some("[::1]:1080".parse().unwrap())
+        );
+        assert_eq!(parse_socks_bind(""), None);
+        assert_eq!(parse_socks_bind("127.0.0.1"), None);
+        assert_eq!(parse_socks_bind("localhost:1080"), None);
+        assert_eq!(parse_socks_bind("127.0.0.1:99999"), None);
     }
 
     #[test]

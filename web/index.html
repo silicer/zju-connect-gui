@@ -103,34 +103,39 @@
       <input type="checkbox" x-model="proxyOnly">
       仅代理（不启用全局 VPN）
     </label>
-    <div x-show="!isMacOS && proxyOnly" style="margin-left:1.5rem;margin-bottom:1rem;padding-left:0.5rem;border-left:2px solid var(--pico-muted-border-color)">
+    <div x-show="!isMacOS && processProxySupported && proxyOnly" style="margin-left:1.5rem;margin-bottom:1rem;padding-left:0.5rem;border-left:2px solid var(--pico-muted-border-color)">
       <label>
-        <input type="checkbox" x-model="settings.proxybridgeEnabled" @change="if ($event.target.checked) ensureDefaultProxybridgeProcesses(); else settings.proxybridgeProcesses = []">
-        启用 ProxyBridge 进程代理
+        <!-- Turning the switch off must not wipe the list: `proxybridgeEnabled`
+             already gates the feature, and users who toggle it temporarily (to
+             compare with a direct connection) would lose a hand-edited list. -->
+        <input type="checkbox" x-model="settings.proxybridgeEnabled" @change="if ($event.target.checked) ensureDefaultProcessProxyProcesses()">
+        启用进程代理（仅代理指定进程）
       </label>
       <div x-show="settings.proxybridgeEnabled" style="margin-left:1rem">
         <label style="font-size:0.85rem;color:var(--pico-muted-color)">
           代理进程列表（每行一个进程名，支持通配符 *）：
-          <textarea x-model="proxybridgeProcessesText" rows="4"
+          <textarea x-model="processProxyProcessesText" rows="4"
             placeholder="chrome.exe&#10;firefox.exe&#10;steam*.exe"
             style="font-family:monospace;font-size:0.8rem"></textarea>
         </label>
         <p style="font-size:0.75rem;color:var(--pico-muted-color);margin-top:0.3rem">
-          💡 修改进程列表或路径后，需停止并重新连接才生效
+          💡 修改进程列表后，需停止并重新连接才生效；仅 TCP 流量会被代理
         </p>
-        <label style="font-size:0.85rem;color:var(--pico-muted-color)">
-          ProxyBridge 路径（留空自动检测）：
-          <input type="text" x-model="settings.proxybridgePath"
-            placeholder="留空自动检测（安装目录 / 捆绑目录）">
-        </label>
         <p x-show="needsElevation" style="font-size:0.75rem;color:#f59e0b;margin-top:0.3rem">
           ⚠️ 此功能需要管理员/root 权限
         </p>
         <p x-show="isWindows" style="font-size:0.75rem;color:var(--pico-muted-color);margin-top:0.3rem">
           💡 缺少 WinDivert 驱动时会自动安装（需要管理员权限）
         </p>
+        <p x-show="isLinux" style="font-size:0.75rem;color:var(--pico-muted-color);margin-top:0.3rem">
+          💡 通过 eBPF 在 socket 层重写目标地址，需要内核支持 cgroup/eBPF（内核 5.8+）
+        </p>
       </div>
     </div>
+    <p x-show="!isMacOS && !processProxySupported && proxyOnly"
+       style="font-size:0.75rem;color:var(--pico-muted-color);margin-left:1.5rem">
+      💡 当前平台不支持进程代理（Windows 仅提供 x86_64 版本，macOS 无可用拦截机制）
+    </p>
     <label>
       <input type="checkbox" x-model="settings.debugDump">
       调试转储
@@ -170,8 +175,10 @@
       <button class="outline secondary small" @click="clearLogs()">清空</button>
     </div>
     <div class="log-viewer" x-ref="logViewer">
-      <template x-for="(line, i) in logs" :key="i">
-        <div class="log-entry" x-text="line"></div>
+      <!-- Keyed by a monotonic id, not by the array index: truncating the buffer
+           shifts every index, which makes Alpine re-text every remaining node. -->
+      <template x-for="entry in logs" :key="entry.id">
+        <div class="log-entry" x-text="entry.text"></div>
       </template>
     </div>
   </div>
@@ -249,8 +256,15 @@ async function apiFetch(path, opts = {}) {
   return r;
 }
 
-const appPlatform = navigator.platform || navigator.userAgentData?.platform || '';
-const defaultProxybridgeProcesses = /Win/i.test(appPlatform) ? ['mstsc.exe'] : (/Mac/i.test(appPlatform) ? [] : ['xfreerdp']);
+// First guess for the very first paint, replaced by the authoritative answer from
+// `/api/status`. `navigator.platform` is deprecated and cannot distinguish x86_64
+// Windows from ARM64 Windows, where this build cannot do per-process proxying at
+// all, so the backend decides and the UI only renders what it is told.
+const guessedPlatform = /Win/i.test(navigator.userAgent)
+  ? 'windows'
+  : (/Mac|iPhone|iPad/i.test(navigator.userAgent) ? 'macos' : 'linux');
+const fallbackProcessProxyProcesses =
+  guessedPlatform === 'windows' ? ['mstsc.exe'] : (guessedPlatform === 'macos' ? [] : ['xfreerdp']);
 
 document.addEventListener('alpine:init', () => {
   Alpine.data('app', () => ({
@@ -261,17 +275,21 @@ document.addEventListener('alpine:init', () => {
     stopping: false,
     sseErrors: 0,
     logs: [],
+    _logSeq: 0,
     _pendingLogs: [],
     _logFlushTimer: null,
-    isMacOS: /Mac/i.test(appPlatform),
-    isWindows: /Win/i.test(appPlatform),
+    os: guessedPlatform,
+    processProxySupported: guessedPlatform !== 'macos',
+    defaultProcessProxyProcesses: fallbackProcessProxyProcesses,
+    get isMacOS() { return this.os === 'macos'; },
+    get isWindows() { return this.os === 'windows'; },
+    get isLinux() { return this.os === 'linux'; },
     settings: {
       username: '', password: '',
       socksBind: '127.0.0.1:1080', httpBind: '127.0.0.1:8888',
       tunMode: true, debugDump: false,
       eipBrowserProgram: '', eipBrowserArgs: [],
-      proxybridgeEnabled: false, proxybridgeProcesses: [...defaultProxybridgeProcesses],
-      proxybridgePath: '',
+      proxybridgeEnabled: false, proxybridgeProcesses: [...fallbackProcessProxyProcesses],
     },
     get proxyOnly() {
       return !this.settings.tunMode;
@@ -285,19 +303,22 @@ document.addEventListener('alpine:init', () => {
     set eipBrowserArgsText(v) {
       this.settings.eipBrowserArgs = v.split('\n').map(s => s.trim()).filter(s => s);
     },
-    get proxybridgeProcessesText() {
+    get processProxyProcessesText() {
       return (this.settings.proxybridgeProcesses || []).join('\n');
     },
-    set proxybridgeProcessesText(v) {
+    set processProxyProcessesText(v) {
       this.settings.proxybridgeProcesses = v.split('\n').map(s => s.trim()).filter(s => s);
     },
-    ensureDefaultProxybridgeProcesses() {
+    ensureDefaultProcessProxyProcesses() {
       if (!(this.settings.proxybridgeProcesses || []).length) {
-        this.settings.proxybridgeProcesses = [...defaultProxybridgeProcesses];
+        this.settings.proxybridgeProcesses = [...this.defaultProcessProxyProcesses];
       }
     },
     get needsElevation() {
-      return this.settings.tunMode || (this.settings.proxybridgeEnabled && this.settings.proxybridgeProcesses.length > 0);
+      // No elevation prompt for a backend this build cannot use: the process proxy
+      // is compiled out on macOS and on non-x86_64 Windows.
+      return this.settings.tunMode ||
+        (this.processProxySupported && this.settings.proxybridgeEnabled && this.settings.proxybridgeProcesses.length > 0);
     },
     modal: {
       show: null,
@@ -334,13 +355,7 @@ document.addEventListener('alpine:init', () => {
 
       try {
         const r = await apiFetch('/api/status');
-        if (r.ok) {
-          const s = await r.json();
-          const active = s.sessionActive ?? s.session_active;
-          this.status.running = active;
-          this.status.ready = s.ready;
-          this.status.state = active ? (s.ready ? 'connected' : 'connecting') : 'stopped';
-        }
+        if (r.ok) this.applyStatus(await r.json());
       } catch (e) {
         if (e.authFailed) this.statusMessage = e.message;
       }
@@ -386,7 +401,11 @@ document.addEventListener('alpine:init', () => {
         this.captchaPoints = []; this.captchaNaturalW = 0; this.captchaNaturalH = 0;
         this.statusMessage = '';
       });
-      es.addEventListener('error', (e) => {
+      // `proxy_error`, not `error`: `es.onerror` below receives the transport
+      // failure, and a business event called `error` would fire both handlers —
+      // JSON.parse(undefined) on every disconnect, and every real error counted
+      // towards the "connection lost" threshold.
+      es.addEventListener('proxy_error', (e) => {
         const d = JSON.parse(e.data);
         this.statusMessage = d.message;
         this.starting = false; this.stopping = false;
@@ -404,24 +423,36 @@ document.addEventListener('alpine:init', () => {
     async refreshStatus() {
       try {
         const r = await apiFetch('/api/status');
-        if (r.ok) {
-          const s = await r.json();
-          const active = s.sessionActive ?? s.session_active;
-          this.status.running = active;
-          this.status.ready = s.ready;
-          this.status.state = active ? (s.ready ? 'connected' : 'connecting') : 'stopped';
-          if ((s.awaiting === 'sms' || s.awaiting === 'callback') &&
-              (!this.modal.show || this.modal.inputKind !== s.awaiting)) {
-            this.modal = {
-              show: 'input',
-              title: s.awaiting === 'sms' ? '短信验证码' : '输入需求',
-              prompt: s.awaiting === 'sms' ? 'Please enter the SMS code' : 'Please enter the callback URL',
-              inputKind: s.awaiting, inputValue: '', captchaBase64: '',
-            };
-            this.statusMessage = '';
-          }
-        }
+        if (r.ok) this.applyStatus(await r.json());
       } catch (e) {}
+    },
+
+    // One place that turns a `/api/status` payload into UI state, used by the
+    // initial load and the periodic refresh alike.
+    applyStatus(s) {
+      const active = s.sessionActive ?? s.session_active;
+      this.status.running = active;
+      this.status.ready = s.ready;
+      this.status.state = active ? (s.ready ? 'connected' : 'connecting') : 'stopped';
+      // Platform facts come from the backend: it can tell ARM64 Windows apart,
+      // which `navigator.platform` cannot, and it owns the default process list.
+      if (s.os) this.os = s.os;
+      if (typeof s.processProxySupported === 'boolean') {
+        this.processProxySupported = s.processProxySupported;
+      }
+      if (Array.isArray(s.defaultProcessProxyProcesses) && s.defaultProcessProxyProcesses.length) {
+        this.defaultProcessProxyProcesses = s.defaultProcessProxyProcesses;
+      }
+      if ((s.awaiting === 'sms' || s.awaiting === 'callback') &&
+          (!this.modal.show || this.modal.inputKind !== s.awaiting)) {
+        this.modal = {
+          show: 'input',
+          title: s.awaiting === 'sms' ? '短信验证码' : '输入需求',
+          prompt: s.awaiting === 'sms' ? 'Please enter the SMS code' : 'Please enter the callback URL',
+          inputKind: s.awaiting, inputValue: '', captchaBase64: '',
+        };
+        this.statusMessage = '';
+      }
     },
 
     queueLog(line) {
@@ -441,7 +472,10 @@ document.addEventListener('alpine:init', () => {
       // this batch, continue draining on a short timer instead of doing it all
       // in one synchronous Alpine re-render.
       const batch = this._pendingLogs.splice(0, 500);
-      this.logs.push(...batch);
+      // A monotonic id keeps every row's identity stable across the truncation
+      // below, so Alpine only inserts the new nodes instead of rewriting the
+      // surviving 1000.
+      for (const text of batch) this.logs.push({ id: this._logSeq++, text });
       if (this.logs.length > 1000) this.logs.splice(0, this.logs.length - 1000);
       if (this._pendingLogs.length) {
         this._logFlushTimer = setTimeout(() => this.flushLogs(), 50);
@@ -467,7 +501,7 @@ document.addEventListener('alpine:init', () => {
       try {
         const r = await apiFetch('/api/start', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ options: this.settings }) });
         if (r.status === 412) {
-          const reason = this.settings.tunMode ? '全局模式' : 'ProxyBridge 进程代理';
+          const reason = this.settings.tunMode ? '全局模式' : '进程代理';
           this.statusMessage = `${reason}需要管理员权限，正在请求提权...`;
           const r2 = await apiFetch('/api/elevate', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ options: this.settings }) });
           if (!r2.ok) {
@@ -518,10 +552,18 @@ document.addEventListener('alpine:init', () => {
     onCaptchaClick(event) {
       const container = this.$refs.captchaContainer, img = this.$refs.captchaImg;
       if (!container || !img) return;
-      const rect = container.getBoundingClientRect();
-      const clickX = event.clientX - rect.left, clickY = event.clientY - rect.top;
-      const scaleX = this.captchaNaturalW / img.clientWidth, scaleY = this.captchaNaturalH / img.clientHeight;
-      const naturalX = Math.round(clickX * scaleX), naturalY = Math.round(clickY * scaleY);
+      // Client rects, not offset ones: the modal can be scrolled or transformed.
+      // And refuse to scale against a zero width — an image that has not laid out
+      // yet (or is hidden) would give `Infinity`/`NaN` coordinates that the
+      // backend then sends to the login form.
+      const imgRect = img.getBoundingClientRect();
+      const containerRect = container.getBoundingClientRect();
+      if (!imgRect.width || !imgRect.height || !this.captchaNaturalW || !this.captchaNaturalH) return;
+      const clickX = event.clientX - containerRect.left, clickY = event.clientY - containerRect.top;
+      const scaleX = this.captchaNaturalW / imgRect.width, scaleY = this.captchaNaturalH / imgRect.height;
+      const naturalX = Math.round((event.clientX - imgRect.left) * scaleX);
+      const naturalY = Math.round((event.clientY - imgRect.top) * scaleY);
+      if (!Number.isFinite(naturalX) || !Number.isFinite(naturalY)) return;
       this.captchaPoints.push({ x: clickX, y: clickY, nx: naturalX, ny: naturalY });
     },
 

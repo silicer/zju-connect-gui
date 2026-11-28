@@ -13,11 +13,11 @@ pub fn init_console_for_signaling() {}
 
 /// True when running as root (euid 0).
 ///
-/// TUN mode and ProxyBridge (NFQUEUE interception) both require root on
-/// Linux; zju-connect's non-TUN mode runs fine as a regular user. The manager
-/// rejects TUN/ProxyBridge starts when this is false, and the frontend offers
-/// an elevation flow (which is unsupported on unix, so the start is then
-/// retried with those features disabled).
+/// TUN mode and the per-process proxy (loading and attaching eBPF programs to
+/// a cgroup) both require root on Linux; zju-connect's non-TUN mode runs fine as
+/// a regular user. The manager rejects TUN/per-process starts when this is
+/// false, and the frontend offers an elevation flow (which is unsupported on
+/// unix, so the start is then retried with those features disabled).
 pub fn is_process_elevated() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
