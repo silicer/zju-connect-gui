@@ -2952,6 +2952,7 @@ dependencies = [
  "axum",
  "aya",
  "aya-build",
+ "aya-obj",
  "base64",
  "chrono",
  "embed-resource",

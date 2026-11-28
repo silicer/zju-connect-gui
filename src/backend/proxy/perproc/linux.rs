@@ -164,6 +164,14 @@ fn acting_uid() -> Option<u32> {
 /// the file is a few dozen lines, and pulling `nix`'s user feature in for it would
 /// add a dependency for one lookup.
 fn uid_of_user(name: &str) -> Option<u32> {
+    // An empty name would match the first malformed line that happens to start with
+    // a colon, so refuse it explicitly.
+    if name.is_empty() {
+        return None;
+    }
+    // Only local accounts are covered. An LDAP/SSSD user has no `/etc/passwd` entry, in
+    // which case the caller falls back to the normal cgroup resolution — do not make
+    // this look like it reads NSS.
     let passwd = fs::read_to_string("/etc/passwd").ok()?;
     passwd.lines().find_map(|line| {
         let mut fields = line.split(':');
@@ -410,46 +418,93 @@ fn programs_label(relay_has_v6: bool) -> &'static str {
 /// connection may go out unproxied — so failing to start the whole proxy over a
 /// missing optimisation would be the wrong trade.
 ///
-/// `note_exec` is the one that feeds the ring buffer the reader thread wakes on;
+/// `note_exec` is the one that feeds the ring buffer the reader thread wakes on,
 /// `note_exit` keeps the allowlist honest on its own (an exited thread group is
-/// removed immediately instead of up to 10 s later), and `note_fork` extends the
-/// selection to a child that never execs. They are attached on the same
-/// all-or-nothing basis — a half-attached set that silently leaks entries would be
-/// worse than not attaching at all.
+/// removed immediately instead of up to 10 s later). Those two are attached as a
+/// pair: if the second fails the first is detached again, because a `note_exec`
+/// writing into a ring nobody reads would leak every event.
 ///
-/// `note_fork` is the exception: it needs an offset read from the kernel's own
-/// tracepoint format (see [`fork_child_offset`]), and without it the program can
-/// only return immediately. It is then left unattached, because a tracepoint that
-/// fires for every `clone()` on the machine and does nothing is pure overhead.
+/// `note_fork` is attached separately and may fail on its own: it needs an offset
+/// read from the kernel's own tracepoint format (see [`fork_child_offset`]), and a
+/// kernel that refuses the program must not cost us the other two. Without an
+/// offset it is not attached at all — a tracepoint that fires for every `clone()`
+/// on the machine and immediately returns is pure overhead.
 fn attach_sched_tracepoints(ebpf: &mut Ebpf) -> Result<(), String> {
-    let mut programs: Vec<(&str, &str)> = vec![
+    let mut attached: Vec<(&str, aya::programs::trace_point::TracePointLinkId)> = Vec::new();
+    for (program_name, tracepoint) in [
         ("note_exec", "sched_process_exec"),
         ("note_exit", "sched_process_exit"),
-    ];
-    if let Some(offset) = fork_child_offset() {
-        let mut map: aya::maps::Array<&mut MapData, u32> = ebpf
-            .map_mut("FORK_CHILD_OFFSET")
-            .ok_or("the eBPF map FORK_CHILD_OFFSET is missing from the object")?
-            .try_into()
-            .map_err(|err| format!("FORK_CHILD_OFFSET: {err}"))?;
-        map.set(0, offset, 0)
-            .map_err(|err| format!("cannot set FORK_CHILD_OFFSET: {err}"))?;
-        programs.push(("note_fork", "sched_process_fork"));
+    ] {
+        match load_and_attach_tracepoint(ebpf, program_name, tracepoint) {
+            Ok(link) => attached.push((program_name, link)),
+            Err(err) => {
+                // Undo a partial attach: leaving `note_exec` behind with nobody
+                // draining its ring buffer is worse than not attaching it.
+                for (name, link) in attached {
+                    // `detach` lives on the program and takes the link id, so the
+                    // program has to be looked up again to undo the attach.
+                    let program: Option<&mut TracePoint> = ebpf
+                        .program_mut(name)
+                        .and_then(|program| program.try_into().ok());
+                    let detached = program.map(|program| program.detach(link).is_ok());
+                    log::debug!(
+                        "per-process proxy: detached {name} again after a failed attach \
+                         (detached: {detached:?})"
+                    );
+                }
+                return Err(err);
+            }
+        }
     }
-    for (program_name, tracepoint) in programs {
-        let program: &mut TracePoint = ebpf
-            .program_mut(program_name)
-            .ok_or_else(|| format!("the eBPF program {program_name} is missing from the object"))?
-            .try_into()
-            .map_err(|err| format!("cannot load {program_name}: {err}"))?;
-        program
-            .load()
-            .map_err(|err| format!("cannot load {program_name}: {err}"))?;
-        program
-            .attach("sched", tracepoint)
-            .map_err(|err| format!("cannot attach the {tracepoint} tracepoint: {err}"))?;
+
+    // `note_fork` is independent: it extends the selection to a child that never
+    // execs (a daemon forking workers, which no exec tracepoint ever reports), and
+    // losing just this one only means such children wait for the 10 s scan.
+    let Some(offset) = fork_child_offset() else {
+        log::debug!(
+            "per-process proxy: the kernel does not expose a sched_process_fork format; \
+             children that never exec will not be picked up until the next scan"
+        );
+        return Ok(());
+    };
+    if let Err(err) = set_fork_child_offset(ebpf, offset) {
+        log::warn!("per-process proxy: {err}; children that never exec will not be proxied");
+        return Ok(());
+    }
+    if let Err(err) = load_and_attach_tracepoint(ebpf, "note_fork", "sched_process_fork") {
+        log::warn!("per-process proxy: {err}; children that never exec will not be proxied");
     }
     Ok(())
+}
+
+/// Write the record offset `note_fork` reads `child_pid` from.
+fn set_fork_child_offset(ebpf: &mut Ebpf, offset: u32) -> Result<(), String> {
+    let mut map: aya::maps::Array<&mut MapData, u32> = ebpf
+        .map_mut("FORK_CHILD_OFFSET")
+        .ok_or("the eBPF map FORK_CHILD_OFFSET is missing from the object")?
+        .try_into()
+        .map_err(|err| format!("FORK_CHILD_OFFSET: {err}"))?;
+    map.set(0, offset, 0)
+        .map_err(|err| format!("cannot set FORK_CHILD_OFFSET: {err}"))
+}
+
+/// Load and attach one tracepoint program, returning the link so it can be undone.
+fn load_and_attach_tracepoint(
+    ebpf: &mut Ebpf,
+    program_name: &str,
+    tracepoint: &str,
+) -> Result<aya::programs::trace_point::TracePointLinkId, String> {
+    let program: &mut TracePoint = ebpf
+        .program_mut(program_name)
+        .ok_or_else(|| format!("the eBPF program {program_name} is missing from the object"))?
+        .try_into()
+        .map_err(|err| format!("cannot load {program_name}: {err}"))?;
+    program
+        .load()
+        .map_err(|err| format!("cannot load {program_name}: {err}"))?;
+    program
+        .attach("sched", tracepoint)
+        .map_err(|err| format!("cannot attach the {tracepoint} tracepoint: {err}"))
 }
 
 /// Wake up as soon as a process calls `execve()`.
@@ -835,6 +890,13 @@ impl Inner {
         }
 
         let mut map = self.proxy_tgids.lock().unwrap_or_else(|e| e.into_inner());
+        // The scan above walks `/proc` and can take a while on a busy machine; a stop
+        // can land in the middle of it. Re-check under the lock so this cannot write
+        // entries into a map whose programs are being detached or whose relay port is
+        // already closed — the same hazard `review_pid` guards against.
+        if !self.running.load(Ordering::Acquire) {
+            return 0;
+        }
         // Remove processes that exited or no longer match. A pid is reused after
         // exit, so leaving stale entries would eventually redirect an unrelated
         // process — the same class of bug as the old per-port cache.
@@ -869,6 +931,17 @@ impl Inner {
             return false;
         }
         if pid == self.own_pid || !still_running(pid) {
+            return false;
+        }
+        // The tracked client is excluded by identity, not only by name: a user who
+        // renames their `zju-connect` build (or matches it with a `*` pattern) must
+        // still never have the tunnel's own upstream connection proxied into our
+        // relay — that feeds the relay's socket back into itself and deadlocks the
+        // tunnel. `rescan()` already skipped this pid; the tracepoint path has to
+        // agree, or a single exec event is enough to undo the exclusion.
+        if *self.vpn_pid.lock().unwrap_or_else(|e| e.into_inner()) == Some(pid) {
+            let mut map = self.proxy_tgids.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = (*map).remove(&pid);
             return false;
         }
         // Both tracepoints report task ids: the fork hook fires for thread creation
@@ -912,12 +985,15 @@ impl Inner {
     /// handful of them the array was full and the client was no longer excluded —
     /// and a recycled pid could then wrongly exclude an innocent process.
     fn assign_vpn_pid(&self, pid: u32) {
-        let mut current = self.vpn_pid.lock().unwrap_or_else(|e| e.into_inner());
-        if *current == Some(pid) {
-            return;
+        {
+            let mut current = self.vpn_pid.lock().unwrap_or_else(|e| e.into_inner());
+            *current = Some(pid);
         }
-        *current = Some(pid);
-        drop(current);
+        // The slot is written unconditionally, not only when the pid changed: the
+        // slot and the recorded pid are two separate pieces of state, and skipping
+        // the write because `vpn_pid` already agrees would leave a slot that some
+        // other path (a reconciled exit, a previous clear) had zeroed — the client
+        // would then be un-excluded with nobody able to notice.
         let mut slots = self.self_tgids.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(err) = slots.set(VPN_SLOT, pid, 0) {
             log::warn!("per-process proxy: cannot exclude the VPN client pid {pid}: {err}");
@@ -928,6 +1004,10 @@ impl Inner {
     ///
     /// Without this a recycled pid would be excluded forever, and the client's own
     /// reconnects would keep pointing at a dead pid.
+    ///
+    /// Only ever called with userspace's own recorded pid, so it cannot race the
+    /// kernel clearing a slot that a reconnect has already refilled — `note_exit`
+    /// deliberately leaves `SELF_TGIDS` alone for exactly that reason.
     fn reconcile_vpn_pid(&self) {
         let mut current = self.vpn_pid.lock().unwrap_or_else(|e| e.into_inner());
         let Some(pid) = *current else {
@@ -939,7 +1019,7 @@ impl Inner {
         *current = None;
         drop(current);
         let mut slots = self.self_tgids.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(err) = slots.set(VPN_SLOT, 0, 0) {
+        if let Err(err) = slots.set(VPN_SLOT, 0u32, 0) {
             log::warn!("per-process proxy: cannot clear the VPN client slot: {err}");
         }
     }
@@ -1293,6 +1373,60 @@ impl Drop for LinuxInterceptor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Maps and programs the userspace side looks up by name.
+    ///
+    /// This is the only check that can run without `CAP_BPF`: it parses the
+    /// embedded object the same way the kernel would and fails when a map lost its
+    /// `#[map]` attribute (which drops it out of the `maps` section while still
+    /// compiling) or a program was renamed. Both failures are otherwise invisible
+    /// until a real machine tries to attach, and a missing map takes the whole
+    /// tracepoint group down with it.
+    #[test]
+    fn the_embedded_object_exposes_every_map_and_program_we_look_up() {
+        if EBPF_OBJECT.is_empty() {
+            // Built without nightly + rust-src + bpf-linker; `start()` reports that.
+            return;
+        }
+        let object = aya_obj::Object::parse(EBPF_OBJECT).expect("the embedded object must parse");
+        // `aya_obj` also lists rodata/bss/data *sections* here as data maps, under
+        // their section names (`.rodata.cst16`, `.bss`, ...). Real map names never
+        // start with a dot, so this filters those out.
+        let mut maps: Vec<&str> = object
+            .maps
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !name.starts_with('.'))
+            .collect();
+        maps.sort_unstable();
+        assert_eq!(
+            maps,
+            [
+                "COOKIE_DST",
+                "FORK_CHILD_OFFSET",
+                "NEW_EVENTS",
+                "PORT_DST",
+                "PROXY_TGIDS",
+                "RELAY_PORT",
+                "SELF_TGIDS",
+            ],
+            "a map is missing from the `maps` section — check for a dropped #[map] attribute"
+        );
+        let mut programs: Vec<&str> = object.programs.keys().map(String::as_str).collect();
+        programs.sort_unstable();
+        assert_eq!(
+            programs,
+            [
+                "connect4",
+                "connect6",
+                "note_exec",
+                "note_exit",
+                "note_fork",
+                "record_source_port"
+            ],
+            "a program name changed; userspace looks these up by name"
+        );
+    }
 
     #[test]
     fn origdst_layout_matches_the_ebpf_side() {

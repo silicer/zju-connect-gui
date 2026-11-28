@@ -941,6 +941,13 @@ fn spawn_deferred(
                 // syscall each time, then forward it unchanged so the application
                 // connects directly (or fails visibly) instead of hanging.
                 for (packet, addr) in pending {
+                    // A stop can land in the middle of the batch: the WinDivert handle
+                    // is shut down before this thread is joined, so replaying a packet
+                    // here would either fail or, worse, inject traffic after the
+                    // firewall rule has been removed and the relay port closed.
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
                     if let Some(info) = packet::parse(&packet) {
                         inner
                             .state

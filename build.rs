@@ -56,6 +56,19 @@ const EBPF_DIR: &str = "src/backend/proxy/perproc/ebpf";
 /// Name of the eBPF artifact inside `OUT_DIR`, as consumed by `linux.rs`.
 const EBPF_ARTIFACT: &str = "zju-perproc-ebpf";
 
+/// Cross-compiling the eBPF object needs `aya-build`, which is declared under
+/// `[target.'cfg(target_os = "linux")'.build-dependencies]`. Build dependencies
+/// are resolved for the **host**, so that crate simply does not exist when this
+/// script is compiled on Windows or macOS — every reference to it has to be
+/// behind `cfg(target_os = "linux")` or the build fails with
+/// `error[E0433]: use of undeclared crate or module 'aya_build'`.
+///
+/// The runtime check below (`CARGO_CFG_TARGET_OS`) is not enough on its own: it
+/// only decides whether the function *runs*, not whether it *compiles*. The
+/// non-Linux stub covers the one combination that can still reach this point —
+/// a non-Linux host cross-compiling to a Linux target — where no eBPF object can
+/// be produced at all.
+#[cfg(target_os = "linux")]
 fn build_ebpf() {
     // Watch the whole crate, not just `main.rs`: splitting the program across
     // modules is the obvious next refactor, and a stale eBPF object is invisible
@@ -119,6 +132,20 @@ fn build_ebpf() {
             write_placeholder(&artifact);
         }
     }
+}
+
+/// Non-Linux host targeting Linux: `aya-build` is not available, so no object can
+/// be produced. Degrade (or fail, when packaging demands the object).
+#[cfg(not(target_os = "linux"))]
+fn build_ebpf() {
+    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR is always set by cargo");
+    let artifact = Path::new(&out_dir).join(EBPF_ARTIFACT);
+    fail_or_degrade(
+        "this host cannot build the eBPF object: cross-building it needs `aya-build`, which is a \
+         Linux-only build dependency. Build the Linux package on a Linux host."
+            .to_string(),
+    );
+    write_placeholder(&artifact);
 }
 
 /// A missing eBPF object is fatal when packaging needs it, a warning otherwise.

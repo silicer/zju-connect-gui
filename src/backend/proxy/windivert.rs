@@ -33,9 +33,6 @@ const WIN_DIVERT_SERVICE: PCWSTR = w!("WinDivert");
 const DRIVER_FILE_NAME: &str = "WinDivert64.sys";
 
 #[cfg(target_os = "windows")]
-const DRIVER_INSTALL_DIR: &str = r"C:\Windows\System32\drivers";
-
-#[cfg(target_os = "windows")]
 pub(crate) const DLL_FILE_NAME: &str = "WinDivert.dll";
 
 /// Fixed name for the relay's inbound firewall rule.
@@ -136,9 +133,19 @@ fn install_driver(scm: SC_HANDLE, app_dir: &Path) -> Result<(), String> {
             ))
         }
     };
-    let sys_dest = Path::new(DRIVER_INSTALL_DIR).join(DRIVER_FILE_NAME);
-    std::fs::copy(&sys_src, &sys_dest)
-        .map_err(|e| format!("failed to install driver file into System32\\drivers: {e}"))?;
+    // The driver goes where the kernel expects it, which is `drivers\` under the
+    // *system* directory — not necessarily `C:\Windows`: Windows can be installed on
+    // another drive, and a hardcoded path would copy the file to a directory the
+    // service manager never looks at, then fail to start the service with a bare
+    // "file not found".
+    let drivers = system_directory()?.join("drivers");
+    let sys_dest = drivers.join(DRIVER_FILE_NAME);
+    std::fs::copy(&sys_src, &sys_dest).map_err(|e| {
+        format!(
+            "failed to install the driver file into {}: {e}",
+            sys_dest.display()
+        )
+    })?;
 
     // 2) Copy WinDivert.dll next to our exe so the loader finds it there.
     let dll_src = sys_src.with_file_name(DLL_FILE_NAME);
@@ -263,15 +270,19 @@ pub fn remove_relay_firewall_rule() -> Result<(), String> {
     )
 }
 
-/// Absolute path of `netsh.exe` in the system directory.
+/// The Windows system directory, e.g. `C:\Windows\System32`.
 ///
-/// Never let `CreateProcess` resolve this name: it searches the *current
-/// directory* first, and this program runs elevated. The tool is normally
-/// unpacked into a user-writable folder (Desktop, Downloads), so a dropped
-/// `netsh.exe` next to our own executable would be launched with administrator
-/// rights the moment the user connects.
+/// Resolved at run time rather than hardcoded: Windows may be installed on another
+/// drive, and `System32` is not always an x86 directory under WOW64 either.
+///
+/// It is also the *safe* way to reach the console tools this module runs. Never let
+/// `CreateProcess` resolve `netsh.exe` by name: it searches the *current directory*
+/// first, and this program runs elevated. The tool is normally unpacked into a
+/// user-writable folder (Desktop, Downloads), so a dropped `netsh.exe` next to our
+/// own executable would be launched with administrator rights the moment the user
+/// connects.
 #[cfg(target_os = "windows")]
-fn netsh_path() -> Result<std::path::PathBuf, String> {
+fn system_directory() -> Result<std::path::PathBuf, String> {
     use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     let mut buffer = [0u16; 260];
     // SAFETY: the buffer is a valid mutable slice and the call only writes into it.
@@ -279,8 +290,20 @@ fn netsh_path() -> Result<std::path::PathBuf, String> {
     if len == 0 || len >= buffer.len() {
         return Err("cannot locate the Windows system directory".to_string());
     }
-    let dir = String::from_utf16_lossy(&buffer[..len]);
-    Ok(std::path::Path::new(&dir).join("netsh.exe"))
+    Ok(std::path::PathBuf::from(String::from_utf16_lossy(
+        &buffer[..len],
+    )))
+}
+
+/// Absolute path to `netsh.exe` inside the Windows system directory.
+///
+/// Never `Command::new("netsh.exe")`: `CreateProcess` searches the current directory
+/// before `System32`, and this program runs elevated from wherever the user unpacked
+/// it — a user-writable folder. A `netsh.exe` dropped next to our own executable
+/// would be launched with administrator rights the moment the user connects.
+#[cfg(target_os = "windows")]
+fn netsh_path() -> Result<std::path::PathBuf, String> {
+    Ok(system_directory()?.join("netsh.exe"))
 }
 
 /// Run `netsh` and turn a failure into a message that names what was attempted.

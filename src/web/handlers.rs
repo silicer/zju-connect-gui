@@ -291,3 +291,40 @@ pub async fn open_eip_now(
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The UI reads these as `processProxySupported` / `defaultProcessProxyProcesses`
+    /// / `os`. Rust-side renames are invisible to the frontend — a mismatched key
+    /// just yields `undefined`, and the feature silently disappears (that is exactly
+    /// how `processProxySupported` would have hidden the checkbox for everyone).
+    #[test]
+    fn status_snapshot_serialises_as_camel_case() {
+        let snapshot = StatusSnapshot {
+            session_active: true,
+            ready: false,
+            awaiting: Some("需要短信验证码".to_string()),
+            os: "linux".to_string(),
+            process_proxy_supported: true,
+            default_process_proxy_processes: vec!["xfreerdp".to_string()],
+        };
+        let json = serde_json::to_value(&snapshot).expect("snapshot must serialise");
+        let object = json.as_object().expect("snapshot is an object");
+        for key in [
+            "sessionActive",
+            "ready",
+            "awaiting",
+            "os",
+            "processProxySupported",
+            "defaultProcessProxyProcesses",
+        ] {
+            assert!(object.contains_key(key), "missing key {key} in {json}");
+        }
+        assert!(
+            object.keys().all(|key| !key.contains('_')),
+            "snake_case leaked into {json}"
+        );
+    }
+}

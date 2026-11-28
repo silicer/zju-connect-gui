@@ -123,6 +123,10 @@ static RELAY_PORT: Array<u32> = Array::with_max_entries(1, 0);
 /// because the offset depends on how the kernel lays out the `__string` comm
 /// fields (which changed when `__string` moved from a fixed `char[]` to a dynamic
 /// array). A hardcoded offset silently reads the wrong bytes on the other layout.
+/// `#[map]` is load-bearing: without it the static lands in `.bss` instead of the
+/// `maps` section, `map_mut("FORK_CHILD_OFFSET")` returns `None` in userspace, and
+/// every scheduler tracepoint fails to attach.
+#[map]
 static FORK_CHILD_OFFSET: Array<u32> = Array::with_max_entries(1, 0);
 
 /// Thread groups that must never be redirected, whatever the allowlist says.
@@ -287,10 +291,14 @@ fn should_redirect(destination: u32) -> bool {
     if is_excluded(tgid) || !is_selected(tgid) {
         return false;
     }
-    // Loopback (the SOCKS listener and the relay), the 0.0.0.0 placeholder,
-    // broadcast and the whole reserved/experimental 240/4 block (which contains
-    // the limited broadcast address) are not real TCP targets for us.
-    if destination >> 24 == 127 || destination == 0 {
+    // Loopback (the SOCKS listener and the relay), the whole 0/8 placeholder
+    // block, broadcast and the whole reserved/experimental 240/4 block (which
+    // contains the limited broadcast address) are not real TCP targets for us.
+    // The `>> 24 == 0` test rather than `destination == 0` keeps this in lockstep
+    // with `should_leave_v6_alone`, which already refuses all of `::ffff:0.0.0.0/8`:
+    // both hooks must treat the same four v4 blocks the same way or a socket that
+    // changed family would get different treatment.
+    if destination >> 24 == 127 || destination >> 24 == 0 {
         return false;
     }
     destination & 0xf000_0000 != 0xe000_0000 && destination & 0xf000_0000 != 0xf000_0000
@@ -496,7 +504,7 @@ pub fn note_exec(_ctx: TracePointContext) -> u32 {
     0
 }
 
-/// Drop a thread group from the allowlist and the exclusion array when it exits.
+/// Drop an exited thread group from the allowlist.
 ///
 /// The periodic `/proc` scan does this too, but only every 10 s: with a `*`
 /// pattern and a build job creating and destroying thousands of processes, that is
@@ -513,6 +521,15 @@ pub fn note_exec(_ctx: TracePointContext) -> u32 {
 /// `pid == tgid` identifies the group leader, i.e. a real process exit. (A process
 /// whose *leader* exits first while other threads keep running — `pthread_exit` in
 /// `main` — would still be dropped early; the periodic `/proc` scan puts it back.)
+///
+/// `SELF_TGIDS` is deliberately **not** touched here. It is written by userspace
+/// (`assign_vpn_pid`, `reconcile_vpn_pid`) and only ever means "never proxy this
+/// tgid". Clearing a matching slot from kernel space raced a reconnect: the
+/// exiting old client's tgid equals the slot's stale value, the reconnect stored the
+/// *new* pid in the same slot, and this program then zeroed the slot that now held
+/// the live child — leaving the VPN client's own tunnel connection proxied into our
+/// relay, which deadlocks the tunnel. A dead pid is harmless in the array (it can
+/// never appear on a socket again), while a cleared live one is not.
 #[tracepoint(name = "sched_process_exit", category = "sched")]
 pub fn note_exit(_ctx: TracePointContext) -> u32 {
     let id = unsafe { helpers::bpf_get_current_pid_tgid() };
@@ -522,22 +539,6 @@ pub fn note_exit(_ctx: TracePointContext) -> u32 {
         return 0;
     }
     let _ = PROXY_TGIDS.remove(&tgid);
-    // A reconnect reuses the VPN client's pid slot; clearing it here means a
-    // recycled pid is never spuriously excluded. Slot 0 is our own pid and is never
-    // going to exit while this program is loaded, so it is skipped.
-    let mut index = 1;
-    while index < MAX_SELF_TGIDS {
-        match SELF_TGIDS.get(index) {
-            Some(entry) => {
-                if *entry == tgid {
-                    let _ = SELF_TGIDS.set(index, 0u32, 0);
-                    break;
-                }
-            }
-            None => break,
-        }
-        index += 1;
-    }
     0
 }
 
@@ -565,6 +566,13 @@ pub fn note_fork(ctx: TracePointContext) -> u32 {
     let Some(offset) = FORK_CHILD_OFFSET.get(0).copied() else {
         return 0;
     };
+    // An `Array` reads back its zero initialiser, so a map userspace never filled
+    // would otherwise be read as "the field is at offset 0" and the program would
+    // report a garbage pid. Userspace only attaches this program after it has
+    // written the offset, so zero here means the map write failed.
+    if offset == 0 {
+        return 0;
+    }
     let id = unsafe { helpers::bpf_get_current_pid_tgid() };
     let parent = (id >> 32) as u32;
     if parent == 0 || is_excluded(parent) || !is_selected(parent) {

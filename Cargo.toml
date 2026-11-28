@@ -52,6 +52,7 @@ windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
@@ -67,6 +68,11 @@ windows = { version = "0.58", features = [
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["test-util", "macros", "rt"] }
+
+# Parses the embedded eBPF object in a unit test so a missing map (or a missing
+# `#[map]` attribute) is caught on a machine that cannot load BPF at all.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+aya-obj = "0.3"
 
 [build-dependencies]
 embed-resource = "2"

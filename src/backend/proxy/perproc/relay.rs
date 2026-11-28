@@ -634,9 +634,16 @@ impl Relay {
         // Say so here rather than relying on the caller to notice.
         for host in hosts {
             if !bound.contains(host) {
+                // `last_error` is the last bind failure, which is the useful part:
+                // `[::1]` failing with `EADDRNOTAVAIL` means IPv6 is disabled and no
+                // number of retries will help, while a collision is just bad luck.
+                let detail = match &last_error {
+                    Some(err) => format!(", last error: {err}"),
+                    None => String::new(),
+                };
                 observer.log(format!(
-                    "per-process relay: could not bind [{host}]:{port} after {PORT_ATTEMPTS} \
-                     attempts; {} connections will not be proxied",
+                    "per-process relay: could not bind [{host}]:{port}{detail}; {} connections \
+                     will not be proxied",
                     if host.is_ipv6() { "IPv6" } else { "IPv4" }
                 ));
             }
@@ -718,19 +725,63 @@ impl Drop for Relay {
 fn bind_listener(bind: SocketAddr) -> std::io::Result<TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::for_address(bind), Type::STREAM, Some(Protocol::TCP))?;
-    // BSD/Unix only: without it a restart can fail while old sockets sit in
-    // TIME_WAIT.
-    //
-    // Never on Windows: there `SO_REUSEADDR` lets *any* process bind a port that is
-    // still in use, so another local program could steal the relay's port and read
-    // every proxied connection. Windows already permits rebinding over TIME_WAIT for
-    // the exclusive owner, and the relay asks the kernel for a fresh port anyway.
-    #[cfg(unix)]
-    socket.set_reuse_address(true)?;
+    set_listener_ownership(&socket)?;
     socket.bind(&bind.into())?;
     socket.listen(512)?;
     socket.set_nonblocking(true)?;
     TcpListener::from_std(socket.into())
+}
+
+/// Make sure nobody else can bind the relay's port, and that a restart can rebind it.
+///
+/// The relay port is how a reflected connection finds its way back: the app's SYN is
+/// rewritten to `<local ip>:<relay port>` and re-injected as inbound, so whatever
+/// listens on that port receives traffic the app meant for a remote server. Two
+/// different hazards, hence two different options:
+///
+/// - **Unix: `SO_REUSEADDR`.** Without it a restart can fail while old sockets sit in
+///   `TIME_WAIT`. It also lets another local process bind the same port, but it cannot
+///   *steal* it — a later bind of the exact same address is refused while ours is live.
+/// - **Windows: `SO_EXCLUSIVEADDRUSE`.** Merely not setting `SO_REUSEADDR` is not
+///   enough there: any other process can set `SO_REUSEADDR` itself and bind the more
+///   specific `192.168.x.y:<port>` while we hold `0.0.0.0:<port>` — and the specific
+///   address is exactly the destination of every reflected packet, so that process
+///   would receive every proxied connection. `SO_EXCLUSIVEADDRUSE` is the only way to
+///   refuse that. Safe here because the relay always binds port 0 (the kernel picks a
+///   fresh port each session), so there is no `TIME_WAIT` rebind to preserve.
+#[cfg(unix)]
+fn set_listener_ownership(socket: &socket2::Socket) -> std::io::Result<()> {
+    socket.set_reuse_address(true)
+}
+
+#[cfg(windows)]
+fn set_listener_ownership(socket: &socket2::Socket) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{
+        setsockopt, SOCKET, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+    };
+    let enable: u32 = 1;
+    // `setsockopt` takes a byte slice; passing the `u32` through raw parts keeps the
+    // expected `int` width the Winsock documentation specifies.
+    let value = unsafe {
+        std::slice::from_raw_parts(
+            (&enable as *const u32).cast::<u8>(),
+            std::mem::size_of::<u32>(),
+        )
+    };
+    let result = unsafe {
+        setsockopt(
+            SOCKET(socket.as_raw_socket() as usize),
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            Some(value),
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 /// Resolves once the relay has been stopped.
@@ -991,6 +1042,89 @@ mod tests {
         assert!(table.take_for_accept(&key).is_none());
         table.remove(&key);
         assert!(table.is_empty());
+    }
+
+    #[test]
+    fn a_retransmitted_syn_does_not_replace_an_accepted_flow() {
+        let table = NatTable::new();
+        let key = NatKey::new(
+            "127.0.0.1".parse().unwrap(),
+            "10.0.0.1".parse().unwrap(),
+            4000,
+        );
+        let original = entry(key, 3389, "mstsc.exe", Route::Proxy);
+        assert_eq!(
+            table.insert_if_absent(original.clone()),
+            InsertOutcome::Installed
+        );
+        let accepted = table.take_for_accept(&key).expect("matchable");
+        assert!(accepted.is_accepted());
+
+        // The deferred thread finally resolves the same SYN and tries to install the
+        // flow again. Replacing the accepted entry would drop the live connection's
+        // mapping and the next packet would fall through to a direct send.
+        let duplicate = entry(key, 3389, "mstsc.exe", Route::Proxy);
+        assert_eq!(
+            table.insert_if_absent(duplicate.clone()),
+            InsertOutcome::AlreadyTracked
+        );
+        assert!(!duplicate.is_accepted(), "the duplicate must stay unused");
+        let stored = table.get(&key).expect("entry");
+        assert!(
+            Arc::ptr_eq(&stored, &accepted),
+            "the live entry must survive"
+        );
+        assert!(stored.is_accepted());
+    }
+
+    #[test]
+    fn a_different_destination_on_a_reused_port_replaces_the_flow() {
+        let table = NatTable::new();
+        let key = NatKey::new(
+            "127.0.0.1".parse().unwrap(),
+            "10.0.0.1".parse().unwrap(),
+            4000,
+        );
+        let first = entry(key, 3389, "mstsc.exe", Route::Proxy);
+        assert_eq!(
+            table.insert_if_absent(first.clone()),
+            InsertOutcome::Installed
+        );
+        let accepted = table.take_for_accept(&key).expect("matchable");
+
+        // Windows reuses ephemeral ports quickly; the new connection happens to pick
+        // the same source port for a different server. The old entry has to go, or the
+        // new flow would be reflected to the previous destination.
+        let second = entry(key, 443, "chrome.exe", Route::Proxy);
+        assert_eq!(
+            table.insert_if_absent(second.clone()),
+            InsertOutcome::Installed
+        );
+        assert!(accepted.is_closed(), "the superseded flow must be closed");
+        let stored = table.get(&key).expect("entry");
+        assert!(Arc::ptr_eq(&stored, &second));
+        assert_eq!(stored.target.port, 443);
+    }
+
+    #[test]
+    fn a_closed_entry_is_always_replaceable() {
+        let table = NatTable::new();
+        let key = NatKey::new(
+            "127.0.0.1".parse().unwrap(),
+            "10.0.0.1".parse().unwrap(),
+            4000,
+        );
+        let first = entry(key, 3389, "mstsc.exe", Route::Proxy);
+        first.mark_closed();
+        table.insert(first);
+        // Same destination as the closed entry: still replaceable, because the earlier
+        // connection is gone and this SYN is a new one.
+        let second = entry(key, 3389, "mstsc.exe", Route::Proxy);
+        assert_eq!(
+            table.insert_if_absent(second.clone()),
+            InsertOutcome::Installed
+        );
+        assert!(Arc::ptr_eq(&table.get(&key).expect("entry"), &second));
     }
 
     #[test]

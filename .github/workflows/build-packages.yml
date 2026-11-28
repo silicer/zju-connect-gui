@@ -230,17 +230,26 @@ jobs:
           # here should depend on that.
           WINDIVERT_VERSION: v2.2.2
           WINDIVERT_SHA256: 63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15
+          # Top-level directory inside the archive; the DLL and driver live under
+          # its `x64/` subdirectory.
+          WINDIVERT_DIR: WinDivert-2.2.2-A
         run: |
           New-Item -ItemType Directory -Force -Path target\windivert-dist
           $zip = "$env:TEMP\windivert.zip"
-          Invoke-WebRequest -Uri "https://github.com/basil00/WinDivert/releases/download/$env:WINDIVERT_VERSION/WinDivert-2.2.2-A.zip" -OutFile $zip
+          Invoke-WebRequest -Uri "https://github.com/basil00/WinDivert/releases/download/$env:WINDIVERT_VERSION/$env:WINDIVERT_DIR.zip" -OutFile $zip
           $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLower()
           if ($actual -ne $env:WINDIVERT_SHA256) {
             throw "WinDivert archive checksum mismatch: got $actual, expected $env:WINDIVERT_SHA256"
           }
           Expand-Archive -Path $zip -DestinationPath "$env:TEMP\windivert" -Force
-          Copy-Item "$env:TEMP\windivert\x64\WinDivert.dll" target\windivert-dist\
-          Copy-Item "$env:TEMP\windivert\x64\WinDivert64.sys" target\windivert-dist\
+          # The archive keeps a versioned top-level directory:
+          #   WinDivert-2.2.2-A\x64\WinDivert.dll
+          #   WinDivert-2.2.2-A\x64\WinDivert64.sys
+          # (and an `x86` sibling for 32-bit, which we ignore). Flattening the
+          # path here would make the copy fail at CI time, not locally.
+          $src = Join-Path "$env:TEMP\windivert" $env:WINDIVERT_DIR
+          Copy-Item (Join-Path $src "x64\WinDivert.dll") target\windivert-dist\
+          Copy-Item (Join-Path $src "x64\WinDivert64.sys") target\windivert-dist\
           Get-ChildItem target\windivert-dist
 
       - name: cargo build --release

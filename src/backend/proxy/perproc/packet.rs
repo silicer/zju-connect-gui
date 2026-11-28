@@ -134,7 +134,13 @@ pub fn parse(packet: &[u8]) -> Option<PacketInfo> {
             // connection's data straight to the public network instead of through
             // the relay — a stalled transfer or a RST halfway through an RDP
             // session. The captured buffer length is the segment length in that case.
-            if declared == 0 && packet.len() > ihl {
+            //
+            // The length also has to fit back into the 16-bit header field:
+            // `update_checksums` writes `total_len as u16`, and a packet longer than
+            // 65535 bytes (a whole offloaded super-packet handed over as one buffer)
+            // would be written back as 0 — recreating exactly the inconsistent header
+            // this branch exists to repair.
+            if declared == 0 && packet.len() > ihl && packet.len() <= u16::MAX as usize {
                 declared = packet.len();
             }
             total = declared;
