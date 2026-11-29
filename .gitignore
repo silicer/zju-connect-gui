@@ -22,3 +22,6 @@ zju-connect.pid
 zju-connect.stop
 *.syso
 /.pi-subagents/
+
+# Parallel agent worktrees (not part of the crate)
+/.worktrees/
