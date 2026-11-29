@@ -25,3 +25,7 @@ zju-connect.stop
 
 # Parallel agent worktrees (not part of the crate)
 /.worktrees/
+
+# Per-machine linker config must never be committed (it pins a default target
+# and absolute toolchain paths). Use `.cargo/config.toml.example` instead.
+/.cargo/config.toml

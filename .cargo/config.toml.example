@@ -1,0 +1,22 @@
+# Example per-machine cargo config — copy to `.cargo/config.toml` only if you
+# need it; that file is gitignored on purpose.
+#
+# Why this is not committed:
+#   * `[build] target = ...` silently changes what a bare `cargo build` /
+#     `cargo test` compiles for, so `cargo test --all-targets` on a Linux
+#     checkout would try to build a Windows binary and fail with a linker that
+#     most machines do not have.
+#   * Absolute linker paths are machine-specific.
+#
+# Windows note (MSVC vs gnullvm): the MSVC toolchain's `link.exe` conflicts with
+# the Unix `link` hard-link tool from coreutils. Build with
+# `RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-gnullvm cargo build` instead, which
+# needs MinGW-w64 (e.g. `scoop install mingw-mstorsjo-llvm-ucrt`).
+
+# Uncomment and edit to build for Windows by default on this machine only.
+# [build]
+# target = "x86_64-pc-windows-gnullvm"
+#
+# [target.x86_64-pc-windows-gnullvm]
+# linker = "C:/path/to/mingw/bin/x86_64-w64-mingw32-gcc.exe"
+# ar = "C:/path/to/mingw/bin/x86_64-w64-mingw32-ar.exe"
