@@ -46,6 +46,7 @@ use aya::{
 };
 
 use super::relay::{FlowResolver, NatEntry, NatKey, RelayObserver, Route, Target};
+use super::udp::{self, UdpFlowKey, UdpFlowRequest, UdpPump};
 use super::{ProcessPolicy, StartError, Sweepable};
 
 /// The compiled eBPF object, built by `build.rs`.
@@ -105,6 +106,21 @@ const NAME_CACHE_TTL: Duration = Duration::from_secs(5);
 
 /// cgroup v2 mount point.
 const CGROUP_MOUNT: &str = "/sys/fs/cgroup";
+
+/// First source port a proxied datagram socket is bound into.
+///
+/// Starts just above the default ephemeral range (`net.ipv4.ip_local_port_range` =
+/// 32768-60999) so kernel autobind does not compete for the same numbers. A port
+/// already held by something else makes `get_port` fail and the hook simply tries
+/// the next one, so a collision is harmless.
+const UDP_PORT_POOL_BASE: u32 = 61_000;
+
+/// How many consecutive ports above [`UDP_PORT_POOL_BASE`] may be tried.
+///
+/// Only *connected* datagram sockets draw from the pool and each keeps its port for
+/// its whole lifetime, so a thousand is far more than a desktop needs while staying
+/// inside the non-ephemeral range (61000-61999).
+const UDP_PORT_POOL_COUNT: u32 = 1_000;
 
 fn monotonic_ns() -> u64 {
     let mut spec = libc::timespec {
@@ -638,7 +654,7 @@ pub struct PortResolver {
     observer: Arc<dyn RelayObserver>,
 }
 
-/// The two eBPF maps the resolver needs, installed together once the object is up.
+/// The eBPF maps the resolver needs, installed together once the object is up.
 struct ResolverMaps {
     port_dst: BpfHashMap<MapData, u64, OrigDst>,
     /// Destinations recorded by the connect hook that never became a TCP connection
@@ -646,6 +662,12 @@ struct ResolverMaps {
     /// can expire these: the kernel has no timer, and the `sockops` hook that
     /// normally consumes an entry never fires for them.
     cookie_dst: BpfHashMap<MapData, u64, OrigDst>,
+    /// Source port -> original datagram destination, for proxied UDP sockets.
+    ///
+    /// Unlike [`Self::port_dst`] this is not consumed on read: a datagram socket
+    /// keeps sending from the same port, and every datagram and every reply has to
+    /// be attributed to the same destination.
+    udp_port_dst: BpfHashMap<MapData, u64, OrigDst>,
 }
 
 impl PortResolver {
@@ -662,12 +684,24 @@ impl PortResolver {
         &self,
         port_dst: BpfHashMap<MapData, u64, OrigDst>,
         cookie_dst: BpfHashMap<MapData, u64, OrigDst>,
+        udp_port_dst: BpfHashMap<MapData, u64, OrigDst>,
     ) {
         let mut guard = self.maps.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(ResolverMaps {
             port_dst,
             cookie_dst,
+            udp_port_dst,
         });
+    }
+
+    /// The original destination of a proxied datagram socket.
+    ///
+    /// Not removed: a datagram socket reuses its source port for every packet, so
+    /// the record has to survive until the socket dies or the sweep expires it.
+    fn udp_destination(&self, source_port: u16) -> Option<OrigDst> {
+        let guard = self.maps.lock().unwrap_or_else(|e| e.into_inner());
+        let maps = guard.as_ref()?;
+        maps.udp_port_dst.get(&port_key(false, source_port), 0).ok()
     }
 
     fn policy(&self) -> &ProcessPolicy {
@@ -697,19 +731,7 @@ impl FlowResolver for PortResolver {
         // the source port the sock_ops program recorded.
         let recorded = self.take(peer.is_ipv6(), peer.port())?;
 
-        let ip = match recorded.family {
-            AF_INET6 => {
-                // `ip6` holds the four 32-bit words of the address in the numeric
-                // form the eBPF side decoded them into (`u32::from_be` of the raw
-                // network-order word), so the octets are their big-endian bytes.
-                let mut octets = [0u8; 16];
-                for (index, word) in recorded.ip6.iter().enumerate() {
-                    octets[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
-                }
-                IpAddr::V6(Ipv6Addr::from(octets))
-            }
-            _ => IpAddr::V4(Ipv4Addr::from(recorded.ip4)),
-        };
+        let ip = recorded_ip(&recorded);
         // An AF_INET6 socket may legitimately connect to a v4-mapped address
         // (`::ffff:10.1.2.3`). Keep it as IPv4: the SOCKS5 request would otherwise
         // carry `ATYP_IPV6` for what the proxy sees as an ordinary IPv4 host, and a
@@ -791,12 +813,234 @@ impl FlowResolver for PortResolver {
                 for key in stale {
                     let _ = maps.cookie_dst.remove(&key);
                 }
+                // UDP records are never consumed on read, so the sweep is the only
+                // thing that removes them. A socket that keeps sending refreshes its
+                // timestamp every time the connect/sendmsg hook runs, so a live flow
+                // is not evicted; a closed one goes within `PORT_DST_TTL`.
+                let stale = stale_keys(&maps.udp_port_dst, now, ttl);
+                for key in stale {
+                    let _ = maps.udp_port_dst.remove(&key);
+                }
                 dropped
             }
             None => 0,
         };
         self.names.sweep();
         dropped
+    }
+}
+
+/// Userspace half of the Linux UDP path.
+///
+/// The kernel redirects a listed process's datagram socket to one port of a pool it
+/// reserved with `bpf_bind`, and records `source port -> original destination`. This
+/// relay owns the *socket side*: a single UDP socket bound on `127.0.0.1:<relay
+/// port>` that receives every redirected datagram, looks the flow up by the sender's
+/// source port, and answers from the same socket so the reply's source address is
+/// exactly what the application connected to.
+///
+/// Why a single port rather than one per flow: `bpf_bind` has to name the port from
+/// the kernel side, and the port has to be *reserved* (bound) by somebody before
+/// `connect()` succeeds. One listener that demultiplexes on the peer's source port
+/// keeps the kernel side to a single constant and lets userspace do all the
+/// bookkeeping it already does for TCP.
+struct LinuxUdpRelay {
+    /// The original binding, kept alive so the port stays ours even while the
+    /// receive thread and the sink hold their own duplicates.
+    _socket: std::net::UdpSocket,
+    port: u16,
+    resolver: Arc<PortResolver>,
+    observer: Arc<dyn RelayObserver>,
+    pump: Arc<UdpPump>,
+    /// Set by [`Self::stop`] to end the receive thread.
+    running: AtomicBool,
+    /// The receive thread; joined on stop so the socket is not read after the pump
+    /// is gone.
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Datagrams refused because no redirect record existed, logged at most once per
+    /// interval so a loopback port scan cannot flood the UI log.
+    refused: Mutex<RefusalCounter>,
+}
+
+/// Rate limiter for "datagram from a port we did not redirect".
+struct RefusalCounter {
+    last: Option<std::time::Instant>,
+    suppressed: u32,
+}
+
+impl LinuxUdpRelay {
+    /// Bind the datagram listener and start the pump.
+    ///
+    /// The socket is bound on an ephemeral loopback port and then handed to the
+    /// kernel, so no reservation race exists: the port in `UDP_RELAY_PORT` is one the
+    /// kernel already gave us.
+    fn start(
+        resolver: &Arc<PortResolver>,
+        proxy: super::socks5::Proxy,
+        observer: Arc<dyn RelayObserver>,
+        runtime: tokio::runtime::Handle,
+    ) -> Result<Arc<Self>, String> {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|err| format!("cannot bind the UDP relay socket: {err}"))?;
+        socket
+            .set_nonblocking(true)
+            .map_err(|err| format!("cannot make the UDP relay socket non-blocking: {err}"))?;
+        let port = socket
+            .local_addr()
+            .map_err(|err| format!("cannot read the UDP relay address: {err}"))?
+            .port();
+        let read_socket = socket
+            .try_clone()
+            .map_err(|err| format!("cannot duplicate the UDP relay socket: {err}"))?;
+        let sink_socket = socket
+            .try_clone()
+            .map_err(|err| format!("cannot duplicate the UDP relay socket: {err}"))?;
+        let relay = Arc::new(Self {
+            _socket: socket,
+            port,
+            resolver: resolver.clone(),
+            observer: observer.clone(),
+            pump: UdpPump::new_with_runtime(
+                proxy,
+                Arc::new(RelaySocketSink {
+                    socket: sink_socket,
+                }),
+                observer.clone(),
+                runtime,
+            ),
+            running: AtomicBool::new(true),
+            thread: Mutex::new(None),
+            refused: Mutex::new(RefusalCounter {
+                last: None,
+                suppressed: 0,
+            }),
+        });
+        let worker = relay.clone();
+        let handle = std::thread::Builder::new()
+            .name("perproc-udp-relay".to_string())
+            .spawn(move || worker.read_loop(read_socket))
+            .map_err(|err| format!("cannot spawn the UDP relay thread: {err}"))?;
+        *relay.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        Ok(relay)
+    }
+
+    /// Receive datagrams, hand the payload to the pump, and drop the original.
+    ///
+    /// Dropping is deliberate: the application's datagram would otherwise also be
+    /// sent directly by the kernel once the hook let it through, leaking it outside
+    /// the tunnel.
+    fn read_loop(self: Arc<Self>, socket: std::net::UdpSocket) {
+        let mut buffer = vec![0u8; udp::MAX_DATAGRAM];
+        while self.running.load(Ordering::Acquire) {
+            match socket.recv_from(&mut buffer) {
+                Ok((len, peer)) => {
+                    let Some(destination) = self.resolver.udp_destination(peer.port()) else {
+                        self.note_refusal(peer);
+                        continue;
+                    };
+                    let ip = recorded_ip(&destination);
+                    let Some(port) = u16::try_from(destination.port).ok().filter(|p| *p != 0)
+                    else {
+                        continue;
+                    };
+                    let target = SocketAddr::new(ip, port);
+                    // The datagram is *not* forwarded by the kernel: the hook let this
+                    // copy through to our listener instead of to the real server, so
+                    // dropping it here is what keeps it inside the tunnel.
+                    self.pump.forward(
+                        UdpFlowRequest {
+                            key: UdpFlowKey {
+                                client: peer,
+                                target,
+                            },
+                            target: Target::new(ip, port),
+                            process: None,
+                        },
+                        &buffer[..len],
+                    );
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(err) => {
+                    log::debug!("per-process proxy: UDP relay receive failed: {err}");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+
+    fn note_refusal(&self, peer: SocketAddr) {
+        let mut counter = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        let due = counter
+            .last
+            .map(|last| now.duration_since(last) >= Duration::from_secs(30))
+            .unwrap_or(true);
+        if due {
+            let suppressed = std::mem::take(&mut counter.suppressed);
+            counter.last = Some(now);
+            let detail = if suppressed > 0 {
+                format!(" ({suppressed} more not shown)")
+            } else {
+                String::new()
+            };
+            self.observer.log(format!(
+                "per-process proxy: dropped a datagram from {peer} — no UDP redirect is recorded for its port{detail}"
+            ));
+        } else {
+            counter.suppressed = counter.suppressed.saturating_add(1);
+        }
+    }
+
+    fn stop(&self) {
+        if !self.running.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        // The receive thread is woken by its own 2 ms poll; joining it first means
+        // the socket is never read after the pump's flow tasks are cancelled.
+        if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+        self.pump.stop();
+    }
+}
+
+/// Sends a decoded reply back out of the relay socket.
+///
+/// The relay socket is bound on the port the kernel rewrote every datagram to, so a
+/// `send_to` from it carries exactly the source the application connected to; no
+/// `bpf_get_socket_cookie` bookkeeping and no synthesised packet are needed here
+/// (unlike Windows, where the application's socket is still connected to the real
+/// server and the reply has to be injected).
+struct RelaySocketSink {
+    socket: std::net::UdpSocket,
+}
+
+impl udp::UdpSink for RelaySocketSink {
+    fn deliver(&self, client: SocketAddr, reply: udp::UdpReply) {
+        // `client` is the flow key's client, i.e. the application's own address and
+        // port — the pump passes it through unchanged, which is what makes a single
+        // socket able to serve every flow.
+        let _ = self.socket.send_to(&reply.payload, client);
+    }
+}
+
+/// Decode an [`OrigDst`] into the address the application meant to reach.
+///
+/// `ip6` holds the four 32-bit words of the address in the numeric form the eBPF
+/// side decoded them into (`u32::from_be` of the raw network-order word), so the
+/// octets are their big-endian bytes.
+fn recorded_ip(recorded: &OrigDst) -> IpAddr {
+    match recorded.family {
+        AF_INET6 => {
+            let mut octets = [0u8; 16];
+            for (index, word) in recorded.ip6.iter().enumerate() {
+                octets[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+            }
+            IpAddr::V6(Ipv6Addr::from(octets))
+        }
+        _ => IpAddr::V4(Ipv4Addr::from(recorded.ip4)),
     }
 }
 
@@ -854,6 +1098,12 @@ struct Inner {
     /// Whether `connect6` is attached, i.e. whether the relay has an IPv6 listener.
     /// Reported by [`super::Interceptor::kind`] so the log names what is really on.
     relay_has_v6: bool,
+    /// Relays UDP flows through the same SOCKS5 listener.
+    ///
+    /// `None` when start-up could not create it (no runtime handle, no free port
+    /// pool); the kernel side then leaves every datagram direct instead of
+    /// black-holing it, because `UDP_RELAY_PORT` stays unset.
+    udp: Mutex<Option<Arc<LinuxUdpRelay>>>,
 }
 
 impl Inner {
@@ -1058,12 +1308,15 @@ pub struct LinuxInterceptor {
 }
 
 impl LinuxInterceptor {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         relay_port: u16,
+        socks_bind: SocketAddr,
         resolver: &Arc<PortResolver>,
         observer: Arc<dyn RelayObserver>,
         vpn_pid: Option<u32>,
         relay_has_v6: bool,
+        udp_runtime: Option<tokio::runtime::Handle>,
     ) -> Result<Self, StartError> {
         if EBPF_OBJECT.is_empty() {
             return Err(StartError::Platform(
@@ -1104,6 +1357,37 @@ impl LinuxInterceptor {
                 .map_err(|err| StartError::Platform(format!("cannot set RELAY_PORT: {err}")))?;
         }
 
+        // The source-port pool a proxied datagram socket is bound into.
+        //
+        // A UDP socket cannot be identified by a kernel-chosen source port (the
+        // `sockops` callback is TCP-only and `connect4` runs before autobind), so the
+        // hook reserves one itself with `bpf_bind`. These two values are what it
+        // walks; without them `reserve_pool_port` returns `None` and every datagram
+        // stays direct, so a missing write here would silently disable Linux UDP.
+        //
+        // The range sits just above the default ephemeral range
+        // (`net.ipv4.ip_local_port_range` = 32768-60999) so the kernel's own autobind
+        // does not race us for it. A port that is already taken simply fails
+        // `get_port` and the hook moves to the next one, so a collision costs
+        // nothing but one loop iteration.
+        {
+            let mut base: Array<MapData, u32> = ebpf
+                .take_map("PORT_POOL_BASE")
+                .ok_or_else(|| StartError::Platform("eBPF map PORT_POOL_BASE is missing".into()))?
+                .try_into()
+                .map_err(|err| StartError::Platform(format!("PORT_POOL_BASE: {err}")))?;
+            base.set(0, UDP_PORT_POOL_BASE, 0)
+                .map_err(|err| StartError::Platform(format!("cannot set PORT_POOL_BASE: {err}")))?;
+            let mut count: Array<MapData, u32> = ebpf
+                .take_map("PORT_POOL_COUNT")
+                .ok_or_else(|| StartError::Platform("eBPF map PORT_POOL_COUNT is missing".into()))?
+                .try_into()
+                .map_err(|err| StartError::Platform(format!("PORT_POOL_COUNT: {err}")))?;
+            count.set(0, UDP_PORT_POOL_COUNT, 0).map_err(|err| {
+                StartError::Platform(format!("cannot set PORT_POOL_COUNT: {err}"))
+            })?;
+        }
+
         // Our own process is a hard exclusion: the relay and the SOCKS client both
         // live here, so redirecting them would loop through our own listener.
         let own_pid = std::process::id();
@@ -1128,6 +1412,11 @@ impl LinuxInterceptor {
             .ok_or_else(|| StartError::Platform("eBPF map COOKIE_DST is missing".into()))?
             .try_into()
             .map_err(|err| StartError::Platform(format!("COOKIE_DST: {err}")))?;
+        let udp_port_dst: BpfHashMap<MapData, u64, OrigDst> = ebpf
+            .take_map("UDP_PORT_DST")
+            .ok_or_else(|| StartError::Platform("eBPF map UDP_PORT_DST is missing".into()))?
+            .try_into()
+            .map_err(|err| StartError::Platform(format!("UDP_PORT_DST: {err}")))?;
         let mut self_tgids: Array<MapData, u32> = ebpf
             .take_map("SELF_TGIDS")
             .ok_or_else(|| StartError::Platform("eBPF map SELF_TGIDS is missing".into()))?
@@ -1217,7 +1506,76 @@ impl LinuxInterceptor {
 
         // From here on the kernel may redirect connections, so the resolver must be
         // able to answer for them.
-        resolver.install(port_dst, cookie_dst);
+        resolver.install(port_dst, cookie_dst, udp_port_dst);
+
+        // UDP is set up before `Inner` exists, because every remaining use of `ebpf`
+        // has to happen before the object moves into it. The relay itself only needs
+        // the resolver, which was installed one line above.
+        let udp = match udp_runtime {
+            Some(runtime) => match LinuxUdpRelay::start(
+                resolver,
+                super::socks5::Proxy::new(socks_bind),
+                observer.clone(),
+                runtime,
+            ) {
+                Ok(relay) => {
+                    let mut map: Array<MapData, u32> = ebpf
+                        .take_map("UDP_RELAY_PORT")
+                        .ok_or_else(|| {
+                            StartError::Platform("eBPF map UDP_RELAY_PORT is missing".into())
+                        })?
+                        .try_into()
+                        .map_err(|err| StartError::Platform(format!("UDP_RELAY_PORT: {err}")))?;
+                    // Publishing the port is the commit point: until it is set the
+                    // kernel keeps every datagram direct.
+                    map.set(0, u32::from(relay.port), 0).map_err(|err| {
+                        StartError::Platform(format!("cannot set UDP_RELAY_PORT: {err}"))
+                    })?;
+                    observer.log(format!(
+                        "per-process proxy: UDP relay listening on 127.0.0.1:{}",
+                        relay.port
+                    ));
+                    Some(relay)
+                }
+                Err(err) => {
+                    observer.log(format!(
+                        "per-process proxy: UDP will not be proxied ({err}); datagrams keep going out directly"
+                    ));
+                    None
+                }
+            },
+            None => {
+                observer.log(
+                    "per-process proxy: UDP will not be proxied (no runtime handle); datagrams keep going out directly"
+                        .to_string(),
+                );
+                None
+            }
+        };
+
+        // The UDP hooks are attached only once a listener exists: attaching
+        // `sendmsg4` while `UDP_RELAY_PORT` is still unset is harmless (the program
+        // returns immediately), but attaching it after a failed start would rewrite
+        // `sendto` destinations to a port nothing reads.
+        if udp.is_some() {
+            for name in ["sendmsg4", "recvmsg4", "getpeername4"] {
+                let program: &mut CgroupSockAddr = ebpf
+                    .program_mut(name)
+                    .ok_or_else(|| {
+                        StartError::Platform(format!(
+                            "eBPF program {name} is missing from the object"
+                        ))
+                    })?
+                    .try_into()
+                    .map_err(|err| StartError::Platform(format!("{name}: {err}")))?;
+                program
+                    .load()
+                    .map_err(|err| StartError::Platform(format!("cannot load {name}: {err}")))?;
+                program
+                    .attach(&dir, CgroupAttachMode::AllowMultiple)
+                    .map_err(|err| StartError::Platform(format!("cannot attach {name}: {err}")))?;
+            }
+        }
 
         // The reader thread needs the `Arc`, so the handle is installed right after.
         let inner = Arc::new(Inner {
@@ -1231,6 +1589,7 @@ impl LinuxInterceptor {
             attach_path: attach_path.clone(),
             reader: Mutex::new(None),
             relay_has_v6,
+            udp: Mutex::new(udp),
         });
 
         // A dedicated thread parks in `epoll` on the exec ring buffer. A tokio task
@@ -1282,10 +1641,17 @@ impl super::Interceptor for LinuxInterceptor {
     fn kind(&self) -> &'static str {
         // Must name what is actually attached: reporting `connect6` when the relay
         // has no IPv6 listener would hide the reason IPv6 traffic is not proxied.
-        if self.inner.relay_has_v6 {
-            "cgroup/connect4+connect6+sockops"
-        } else {
-            "cgroup/connect4+sockops"
+        let has_udp = self
+            .inner
+            .udp
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        match (self.inner.relay_has_v6, has_udp) {
+            (true, true) => "cgroup/connect4+connect6+sendmsg4+recvmsg4+getpeername4+sockops",
+            (true, false) => "cgroup/connect4+connect6+sockops",
+            (false, true) => "cgroup/connect4+sendmsg4+recvmsg4+getpeername4+sockops",
+            (false, false) => "cgroup/connect4+sockops",
         }
     }
 
@@ -1345,6 +1711,19 @@ impl super::Interceptor for LinuxInterceptor {
         // `running` under its own lock as a second line of defence.
         self.inner.stop_reader();
         self.inner.clear_allowlist();
+        // After the allowlist is empty the kernel stops redirecting datagrams, so the
+        // listener can go: any datagram still in flight arrives at a port nobody reads
+        // and the application sees one lost packet instead of a rewrite to a dead
+        // relay socket.
+        if let Some(udp) = self
+            .inner
+            .udp
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            udp.stop();
+        }
     }
 }
 
@@ -1406,9 +1785,13 @@ mod tests {
                 "FORK_CHILD_OFFSET",
                 "NEW_EVENTS",
                 "PORT_DST",
+                "PORT_POOL_BASE",
+                "PORT_POOL_COUNT",
                 "PROXY_TGIDS",
                 "RELAY_PORT",
                 "SELF_TGIDS",
+                "UDP_PORT_DST",
+                "UDP_RELAY_PORT",
             ],
             "a map is missing from the `maps` section — check for a dropped #[map] attribute"
         );
@@ -1419,10 +1802,13 @@ mod tests {
             [
                 "connect4",
                 "connect6",
+                "getpeername4",
                 "note_exec",
                 "note_exit",
                 "note_fork",
-                "record_source_port"
+                "record_source_port",
+                "recvmsg4",
+                "sendmsg4"
             ],
             "a program name changed; userspace looks these up by name"
         );
@@ -1434,6 +1820,46 @@ mod tests {
         assert_eq!(core::mem::size_of::<OrigDst>(), 40);
         assert_eq!(core::mem::align_of::<OrigDst>(), 8);
     }
+
+    #[test]
+    fn recorded_destinations_decode_back_to_the_original_address() {
+        // The eBPF side stores `u32::from_be(raw_user_ip4)` — i.e. the numeric value
+        // `0x0A010203` for 10.1.2.3 — and `Ipv4Addr::from(u32)` reads network order,
+        // so the fixture uses the canonical form. The TCP and UDP paths share this
+        // decode, so it is pinned once here.
+        let v4 = OrigDst {
+            ts_ns: 0,
+            ip4: u32::from_be_bytes([10, 1, 2, 3]),
+            port: 3389,
+            family: AF_INET,
+            tgid: 0,
+            ip6: [0; 4],
+        };
+        assert_eq!(recorded_ip(&v4), IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)));
+
+        // `connect6` stores each `user_ip6` word after `u32::from_be`, so
+        // `2001:db8::1` lands as `[0x2001_0db8, 0, 0, 1]` and reading it back with
+        // `to_be_bytes` restores the on-the-wire order.
+        let v6 = OrigDst {
+            ts_ns: 0,
+            ip4: 0,
+            port: 443,
+            family: AF_INET6,
+            tgid: 0,
+            ip6: [0x2001_0db8, 0, 0, 1],
+        };
+        assert_eq!(
+            recorded_ip(&v6),
+            IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().expect("literal"))
+        );
+    }
+
+    // Compile-time invariants on the UDP port pool: the kernel autobinds from
+    // `net.ipv4.ip_local_port_range` (32768-60999 by default), so overlapping it
+    // would make `bpf_bind` collide with ordinary outbound connections, and the hook
+    // narrows each entry to a `u16` port.
+    const _: () = assert!(UDP_PORT_POOL_BASE > 60_999);
+    const _: () = assert!(UDP_PORT_POOL_BASE + UDP_PORT_POOL_COUNT <= 65_535);
 
     #[test]
     fn process_names_are_read_from_the_live_proc_tree() {

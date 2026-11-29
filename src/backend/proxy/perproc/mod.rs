@@ -310,6 +310,10 @@ impl PerProcProxy {
             // Whether an IPv6 listener survived: attaching `connect6` without one
             // turns "IPv6 stays direct" into a connection refused.
             let relay_has_v6 = relay.has_v6();
+            // The UDP pump spawns its flow tasks on the GUI runtime, and this closure
+            // runs inside `spawn_blocking`, where `Handle::current()` panics. A
+            // missing handle makes the platform skip UDP rather than fail to start.
+            let udp_runtime = tokio::runtime::Handle::try_current().ok();
             match tokio::task::spawn_blocking(move || {
                 start_interceptor(
                     relay_port,
@@ -320,6 +324,7 @@ impl PerProcProxy {
                     observer,
                     vpn_pid,
                     relay_has_v6,
+                    udp_runtime,
                 )
             })
             .await
@@ -504,16 +509,25 @@ mod platform {
     #[allow(clippy::too_many_arguments)]
     pub fn start_interceptor(
         relay_port: u16,
-        _socks_bind: SocketAddr,
+        socks_bind: SocketAddr,
         _app_dir: &Path,
         _policy: &ProcessPolicy,
         resolver: Arc<Resolver>,
         observer: Arc<dyn RelayObserver>,
         vpn_pid: Option<u32>,
         relay_has_v6: bool,
+        udp_runtime: Option<tokio::runtime::Handle>,
     ) -> Result<Box<dyn Interceptor>, StartError> {
-        linux::LinuxInterceptor::start(relay_port, &resolver, observer, vpn_pid, relay_has_v6)
-            .map(|interceptor| Box::new(interceptor) as Box<dyn Interceptor>)
+        linux::LinuxInterceptor::start(
+            relay_port,
+            socks_bind,
+            &resolver,
+            observer,
+            vpn_pid,
+            relay_has_v6,
+            udp_runtime,
+        )
+        .map(|interceptor| Box::new(interceptor) as Box<dyn Interceptor>)
     }
 }
 
@@ -540,11 +554,8 @@ mod platform {
         observer: Arc<dyn RelayObserver>,
         vpn_pid: Option<u32>,
         _relay_has_v6: bool,
+        udp_runtime: Option<tokio::runtime::Handle>,
     ) -> Result<Box<dyn Interceptor>, StartError> {
-        // The UDP pump's flow tasks must run somewhere; this is the GUI's own
-        // runtime, captured here because the interceptor is constructed inside
-        // `spawn_blocking`, where `Handle::current()` would panic.
-        let udp_runtime = tokio::runtime::Handle::try_current().ok();
         windows::WindowsInterceptor::start(
             relay_port,
             socks_bind,
@@ -585,6 +596,7 @@ mod platform {
         _observer: Arc<dyn RelayObserver>,
         _vpn_pid: Option<u32>,
         _relay_has_v6: bool,
+        _udp_runtime: Option<tokio::runtime::Handle>,
     ) -> Result<Box<dyn Interceptor>, StartError> {
         Err(StartError::Unsupported)
     }

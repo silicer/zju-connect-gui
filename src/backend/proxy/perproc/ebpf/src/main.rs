@@ -40,7 +40,7 @@
 #![no_main]
 
 use aya_ebpf::{
-    bindings::bpf_sock_addr,
+    bindings::{bpf_sock_addr, sockaddr},
     helpers::generated as helpers,
     macros::{cgroup_sock_addr, map, sock_ops, tracepoint},
     maps::{Array, HashMap, RingBuf},
@@ -74,10 +74,12 @@ pub struct OrigDst {
 
 pub const AF_INET: u32 = 2;
 pub const AF_INET6: u32 = 10;
-/// `SOCK_STREAM`. The connect hooks also fire for `SOCK_DGRAM`, and rewriting a
-/// UDP `connect()` to the TCP relay port would break DNS and QUIC rather than
-/// proxy them — the relay is a TCP listener and there is no UDP relay.
+/// `SOCK_STREAM`.
 const SOCK_STREAM: u32 = 1;
+/// `SOCK_DGRAM`, handled by its own branch in the connect hooks.
+const SOCK_DGRAM: u32 = 2;
+/// `IPPROTO_UDP`, the second opinion on a datagram socket's protocol field.
+const IPPROTO_UDP: u32 = 17;
 /// `IPPROTO_TCP`, used as a second opinion on the hook's `protocol` field.
 const IPPROTO_TCP: u32 = 6;
 
@@ -136,6 +138,40 @@ static FORK_CHILD_OFFSET: Array<u32> = Array::with_max_entries(1, 0);
 #[map]
 static SELF_TGIDS: Array<u32> = Array::with_max_entries(MAX_SELF_TGIDS, 0);
 
+/// Single-slot array holding the UDP relay port.
+///
+/// Kept apart from [`RELAY_PORT`]: the TCP relay is a userspace listener that
+/// cannot serve datagrams, and a shared slot would let a failed UDP start-up
+/// disable TCP proxying (or the reverse).
+#[map]
+static UDP_RELAY_PORT: Array<u32> = Array::with_max_entries(1, 0);
+
+/// First port of the source-port pool handed to proxied datagram sockets.
+///
+/// A UDP flow cannot be identified by its source port the way TCP can: the
+/// `sockops` callback that reports it is TCP-only, and `connect4` runs before the
+/// kernel autobinds one. So the hook *chooses* the port itself with `bpf_bind`
+/// (a non-zero `sin_port` makes the kernel reserve exactly that port and skip the
+/// post-bind hook), which makes the port known at connect time and lets the flow
+/// reuse [`PORT_DST`]. Userspace picks a range that is currently free and writes
+/// the base here; `PORT_POOL_COUNT` says how many consecutive ports may be tried.
+#[map]
+static PORT_POOL_BASE: Array<u32> = Array::with_max_entries(1, 0);
+
+/// How many ports starting at [`PORT_POOL_BASE`] the hook may try.
+#[map]
+static PORT_POOL_COUNT: Array<u32> = Array::with_max_entries(1, 0);
+
+/// Source port -> original datagram destination, for proxied UDP sockets.
+///
+/// Separate from [`PORT_DST`] because the lifetime differs: the TCP entry is
+/// single-use (the relay removes it on accept, so a reused source port can never
+/// inherit a stale destination), while a UDP entry has to stay for as long as the
+/// socket sends datagrams. A UDP flow's freshness is therefore bounded by a
+/// timestamp plus the socket's own exclusive port ownership, not by consumption.
+#[map]
+static UDP_PORT_DST: HashMap<u64, OrigDst> = HashMap::with_max_entries(4096, 0);
+
 /// tgid of every thread group that just called `execve()`, as a ring buffer.
 ///
 /// A ring buffer rather than a hash map because userspace must be *woken* by the
@@ -165,6 +201,15 @@ const LOOPBACK_V4_BYTES: [u8; 4] = [127, 0, 0, 1];
 /// this hook, so the family cannot be changed. Userspace therefore binds a real
 /// `[::1]` listener alongside the IPv4 one.
 const LOOPBACK_V6_WORDS: [u32; 4] = [0, 0, 0, u32::from_ne_bytes([0, 0, 0, 1])];
+
+/// `127.0.0.1` in the numeric form [`read_port`]-style readers compare against.
+///
+/// The write side stores raw memory-order bytes and the read side goes through
+/// `u32::from_be`, so the two are *not* the same number on a little-endian host
+/// (`[127,0,0,1]` is `0x0100_007F` in memory but `0x7F00_0001` canonically).
+/// Comparisons against a received `user_ip4` must use this constant, or every check
+/// silently misses and the reply addresses are never restored.
+const LOOPBACK_V4_CANONICAL: u32 = u32::from_be(u32::from_ne_bytes(LOOPBACK_V4_BYTES));
 
 /// The `sockaddr` fields a connect hook needs, copied out of the context.
 ///
@@ -232,6 +277,21 @@ fn relay_port() -> Option<u32> {
     RELAY_PORT.get(0).copied()
 }
 
+#[inline(always)]
+fn udp_relay_port() -> Option<u32> {
+    UDP_RELAY_PORT.get(0).copied()
+}
+
+#[inline(always)]
+fn port_pool_base() -> Option<u32> {
+    PORT_POOL_BASE.get(0).copied()
+}
+
+#[inline(always)]
+fn port_pool_count() -> u32 {
+    PORT_POOL_COUNT.get(0).copied().unwrap_or(0)
+}
+
 /// Hard exclusion: the GUI process and the VPN client it spawns.
 #[inline(always)]
 fn is_excluded(tgid: u32) -> bool {
@@ -261,6 +321,24 @@ fn now_ns() -> u64 {
     unsafe { helpers::bpf_ktime_get_ns() }
 }
 
+/// The socket's source port, if the kernel has already assigned one.
+///
+/// Read through the context's `sk` pointer (`struct bpf_sock.src_port`, host byte
+/// order). Zero means unbound, which is the normal state inside `connect4` and a
+/// hard "not yet" everywhere else.
+#[inline(always)]
+fn socket_source_port(sock_addr: *mut bpf_sock_addr) -> Option<u16> {
+    let sk = unsafe { (*sock_addr).__bindgen_anon_1.sk };
+    if sk.is_null() {
+        return None;
+    }
+    let port = u32::from(unsafe { (*sk).src_port } & 0xffff);
+    if port == 0 {
+        return None;
+    }
+    u16::try_from(port).ok()
+}
+
 #[inline(always)]
 fn socket_cookie(sock_addr: *mut bpf_sock_addr) -> u64 {
     unsafe { helpers::bpf_get_socket_cookie(sock_addr.cast()) }
@@ -283,6 +361,115 @@ fn write_port(port: u16) -> u32 {
 #[inline(always)]
 fn port_key(family: u32, port: u32) -> u64 {
     ((family as u64) << 32) | (port as u64)
+}
+
+/// `struct sockaddr_in`, built by hand for `bpf_bind`.
+///
+/// `aya_ebpf::bindings` only exposes the generic 16-byte `sockaddr`, which has the
+/// same size and layout as `sockaddr_in` (`sa_family` then `sa_data[14]`), so the
+/// fields are laid out here and the pointer is cast at the call site.
+#[repr(C)]
+struct SockaddrIn {
+    family: u16,
+    port: u16,
+    addr: u32,
+    zero: [u8; 8],
+}
+
+/// Reserve `port` as this socket's source port.
+///
+/// Needed because a UDP flow cannot be identified by a source port the kernel
+/// chose: `sockops` is TCP-only and `connect4` runs before `inet_autobind`. A
+/// non-zero `sin_port` makes `__inet_bind` reserve exactly that port and set
+/// `inet_sport`, so the port is known here and can key [`UDP_PORT_DST`].
+/// `BIND_FROM_BPF` also skips the post-bind hook, so this cannot recurse.
+#[inline(always)]
+fn bind_source_port(sock_addr: *mut bpf_sock_addr, port: u16) -> bool {
+    let mut addr = SockaddrIn {
+        family: AF_INET as u16,
+        port: u16::to_be(port),
+        addr: 0,
+        zero: [0; 8],
+    };
+    let ret = unsafe {
+        helpers::bpf_bind(
+            sock_addr,
+            (&mut addr as *mut SockaddrIn).cast::<sockaddr>(),
+            core::mem::size_of::<SockaddrIn>() as i32,
+        )
+    };
+    ret == 0
+}
+
+/// Try each port of the pool until the kernel accepts one.
+///
+/// Returns the reserved port. Every failure is an ordinary "that port is in use"
+/// (`EADDRINUSE`), so the loop simply moves on; running out means the pool is
+/// exhausted and the socket stays direct.
+#[inline(always)]
+fn reserve_pool_port(sock_addr: *mut bpf_sock_addr) -> Option<u16> {
+    let base = port_pool_base()?;
+    let count = port_pool_count();
+    if count == 0 {
+        return None;
+    }
+    let mut offset = 0u32;
+    while offset < count {
+        let port = base.wrapping_add(offset);
+        if port == 0 || port > u32::from(u16::MAX) {
+            break;
+        }
+        let port = port as u16;
+        if bind_source_port(sock_addr, port) {
+            return Some(port);
+        }
+        offset += 1;
+    }
+    None
+}
+
+/// Proxy a datagram socket, or leave it direct.
+///
+/// Returns `true` when the destination was rewritten (the caller then returns
+/// without falling through to the TCP path). Anything that cannot be done safely —
+/// no UDP relay, no free pool port, no cookie — leaves the socket direct, which
+/// costs one unproxied datagram but never a broken one.
+fn redirect_udp(ptr: *mut bpf_sock_addr, fields: &Fields, destination: u32) -> bool {
+    let Some(relay) = udp_relay_port() else {
+        return false;
+    };
+    let destination_port = read_port(fields.user_port);
+    // DNS stays direct, and the check runs *before* a port is reserved: the SOCKS5
+    // server would dial the resolver through the tunnel, and zju-connect refuses
+    // destinations outside the sangfor resource whitelist — a refused association
+    // turns into a resolver timeout, which is worse than the local resolution the
+    // README already documents. Returning early also avoids pinning a pool port for
+    // a socket that will never use the relay.
+    if destination_port == 53 {
+        return false;
+    }
+    let Some(source_port) = reserve_pool_port(ptr) else {
+        return false;
+    };
+    let dst = OrigDst {
+        ts_ns: now_ns(),
+        ip4: destination,
+        port: destination_port,
+        family: AF_INET,
+        tgid: current_tgid(),
+        ip6: [0; 4],
+    };
+    if UDP_PORT_DST
+        .insert(&port_key(AF_INET, u32::from(source_port)), &dst, 0)
+        .is_err()
+    {
+        return false;
+    }
+    unsafe {
+        (*ptr).user_ip4 = u32::from_ne_bytes(LOOPBACK_V4_BYTES);
+        (*ptr).user_port = write_port(relay as u16);
+    }
+    true
 }
 
 #[inline(always)]
@@ -363,6 +550,16 @@ fn is_tcp(fields: &Fields) -> bool {
     fields.type_ & 0xf == SOCK_STREAM && fields.protocol == IPPROTO_TCP
 }
 
+/// Is this a datagram socket we can hand to the UDP relay?
+///
+/// The type check alone is not enough: an unconnected `SOCK_DGRAM` socket that
+/// omits the protocol resolves to `IPPROTO_UDP` and reports it in `protocol`, so
+/// both fields agreeing is the honest test.
+#[inline(always)]
+fn is_udp(fields: &Fields) -> bool {
+    fields.type_ & 0xf == SOCK_DGRAM && fields.protocol == IPPROTO_UDP
+}
+
 #[cgroup_sock_addr(connect4)]
 pub fn connect4(ctx: SockAddrContext) -> i32 {
     let ptr = ctx.sock_addr;
@@ -373,7 +570,17 @@ pub fn connect4(ctx: SockAddrContext) -> i32 {
         return 1;
     };
     let destination = u32::from_be(fields.user_ip4);
-    if !is_tcp(&fields) || !should_redirect(destination) {
+    if !should_redirect(destination) {
+        return 1;
+    }
+    if is_udp(&fields) {
+        // A datagram socket is handled by its own path: it needs a reserved source
+        // port and the datagram relay, neither of which the TCP reflection below
+        // can produce.
+        redirect_udp(ptr, &fields, destination);
+        return 1;
+    }
+    if !is_tcp(&fields) {
         return 1;
     }
 
@@ -495,6 +702,133 @@ pub fn record_source_port(ctx: SockOpsContext) -> u32 {
 /// The write goes to a ring buffer so userspace is woken by `epoll` on the map fd.
 /// A full ring buffer (a `make -j64` storm) drops the event rather than blocking;
 /// the periodic `/proc` scan is still there as the backstop for exactly that case.
+/// Proxy an unconnected datagram sent with `sendto`.
+///
+/// `connect4` never runs for such a socket, so this hook is the only chance to
+/// intercept it. By the time `udp_sendmsg` reaches here the kernel has autobound a
+/// source port (`inet_send_prepare` does that before calling into the protocol), so
+/// [`socket_source_port`] gives us the key without needing `bpf_bind` — which is
+/// unavailable outside the connect hooks anyway.
+///
+/// Returns 0 to let the datagram through unchanged. A rewritten datagram keeps its
+/// destination *address* (the relay is a UDP socket bound on the same machine, so
+/// `127.0.0.1` would make the reply's source address wrong for a socket that never
+/// called `connect()`); instead the relay port is written into `user_port`.
+#[cgroup_sock_addr(sendmsg4)]
+pub fn sendmsg4(ctx: SockAddrContext) -> i32 {
+    let ptr = ctx.sock_addr;
+    let Some(fields) = read_v4_fields(ptr) else {
+        return 0;
+    };
+    if !is_udp(&fields) {
+        return 0;
+    }
+    let destination = u32::from_be(fields.user_ip4);
+    if !should_redirect(destination) {
+        return 0;
+    }
+    let Some(relay) = udp_relay_port() else {
+        return 0;
+    };
+    let destination_port = read_port(fields.user_port);
+    if destination_port == 53 {
+        return 0;
+    }
+    let Some(source_port) = socket_source_port(ptr) else {
+        return 0;
+    };
+    let dst = OrigDst {
+        ts_ns: now_ns(),
+        ip4: destination,
+        port: destination_port,
+        family: AF_INET,
+        tgid: current_tgid(),
+        ip6: [0; 4],
+    };
+    if UDP_PORT_DST
+        .insert(&port_key(AF_INET, u32::from(source_port)), &dst, 0)
+        .is_err()
+    {
+        return 0;
+    }
+    unsafe {
+        (*ptr).user_ip4 = u32::from_ne_bytes(LOOPBACK_V4_BYTES);
+        (*ptr).user_port = write_port(relay as u16);
+    }
+    0
+}
+
+/// Restore the real source address on a datagram read by an unconnected socket.
+///
+/// A `sendto`/`recvfrom` socket sees whatever the kernel put in the received
+/// `sockaddr` — with our relay that is the relay's own address, so a QUIC client
+/// checking the peer address would reject the packet. Rewriting it back to the
+/// original destination makes the socket believe the reply came from where it was
+/// sent.
+#[cgroup_sock_addr(recvmsg4)]
+pub fn recvmsg4(ctx: SockAddrContext) -> i32 {
+    let ptr = ctx.sock_addr;
+    let Some(fields) = read_v4_fields(ptr) else {
+        return 0;
+    };
+    let Some(source_port) = socket_source_port(ptr) else {
+        return 0;
+    };
+    let Some(dst) =
+        (unsafe { UDP_PORT_DST.get(&port_key(AF_INET, u32::from(source_port))) }).copied()
+    else {
+        return 0;
+    };
+    // Only touch a source address that is actually ours: the hook is also reached
+    // for sockets we never redirected (any UDP socket in the cgroup, connected or
+    // not), and rewriting those would corrupt unrelated traffic.
+    let received = u32::from_be(fields.user_ip4);
+    if received != LOOPBACK_V4_CANONICAL {
+        return 0;
+    }
+    // Refresh the record. A `connect()`ed datagram socket fires no hook at all after
+    // `connect4`, so without this the entry would age out while the flow is alive and
+    // userspace would stop recognising its replies (the source address would then be
+    // left as the relay's).
+    let mut refreshed = dst;
+    refreshed.ts_ns = now_ns();
+    let _ = UDP_PORT_DST.insert(&port_key(AF_INET, u32::from(source_port)), &refreshed, 0);
+    unsafe {
+        (*ptr).user_ip4 = u32::from_be(dst.ip4);
+        (*ptr).user_port = write_port(dst.port as u16);
+    }
+    0
+}
+
+/// Make `getpeername()` report the real server again.
+///
+/// A proxied datagram socket was `connect()`ed to the relay, so without this the
+/// application would be told its peer is `127.0.0.1:<relay port>` — which a QUIC
+/// stack uses to validate the connection and would therefore reject.
+#[cgroup_sock_addr(getpeername4)]
+pub fn getpeername4(ctx: SockAddrContext) -> i32 {
+    let ptr = ctx.sock_addr;
+    let Some(fields) = read_v4_fields(ptr) else {
+        return 0;
+    };
+    let Some(source_port) = socket_source_port(ptr) else {
+        return 0;
+    };
+    let Some(dst) =
+        (unsafe { UDP_PORT_DST.get(&port_key(AF_INET, u32::from(source_port))) }).copied()
+    else {
+        return 0;
+    };
+    if u32::from_be(fields.user_ip4) != LOOPBACK_V4_CANONICAL {
+        return 0;
+    }
+    unsafe {
+        (*ptr).user_ip4 = u32::from_be(dst.ip4);
+        (*ptr).user_port = write_port(dst.port as u16);
+    }
+    0
+}
+
 #[tracepoint(name = "sched_process_exec", category = "sched")]
 pub fn note_exec(_ctx: TracePointContext) -> u32 {
     let tgid = current_tgid();

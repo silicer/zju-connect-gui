@@ -64,6 +64,8 @@ src/
         packet.rs              IPv4/IPv6 TCP/UDP parse, rewrite, build
         windows.rs             WinDivert capture, SYN reflection (x86_64)
         linux.rs               aya loader: cgroup/connect4+connect6+sockops
+                               plus connect4/sendmsg4/recvmsg4/getpeername4 for
+                               UDP and the userspace datagram relay
         ebpf/                  #![no_std] eBPF crate (workspace member)
       windivert.rs             WinDivert kernel driver ensure/install/start
                                (Windows only, no-op elsewhere)
@@ -163,9 +165,6 @@ refuses to start on Linux with an actionable message.
 ## What's deferred (intentionally)
 
 - macOS validation (compiles, not exercised on CI)
-- UDP proxying on Linux: Windows relays UDP through the same SOCKS5 listener,
-  but Linux is TCP-only there (the cgroup `connect` hook runs before a source
-  port is assigned and `sendmsg` is skipped for a connected socket)
 
 ## Known build pitfalls
 

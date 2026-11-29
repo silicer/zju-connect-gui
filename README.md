@@ -228,14 +228,17 @@ off-the-shelf proxifiers:
   new one is routed, and the NAT table only ages out entries that never got
   accepted or are already closed — an established RDP session is not swept away
   after a minute.
-- **TCP everywhere, plus UDP on Windows.** On Windows every UDP flow of a listed
+- **TCP and UDP on both backends.** On Windows every UDP flow of a listed
   process is relayed through the same SOCKS5 listener (one association per flow,
   replies synthesised back into the application's socket), so QUIC/HTTP3, DTLS
-  and VOIP traffic is proxied too. On Linux only TCP is proxied: the cgroup
-  `connect` hook fires before the kernel assigns a source port and the `sendmsg`
-  hook is skipped for a socket that already called `connect()`, so a UDP path
-  needs a socket-cookie keyed rewrite that does not exist yet — UDP there simply
-  keeps its direct behaviour.
+  and VOIP traffic is proxied too. On Linux the cgroup hooks need a source-port
+  key: the `connect` hook fires before the kernel assigns one and the `sendmsg`
+  hook is skipped for a socket that already called `connect()`, so
+  `connect4` reserves a port itself with `bpf_bind` from a dedicated range
+  (61000-61999) and the reply is restored by `recvmsg4`/`getpeername4`.
+  Port 53 is deliberately exempt: proxying a DNS query would make the SOCKS5
+  server dial the resolver outside the sangfor whitelist and get the whole
+  tunnel shut down, which is worse than the local resolution documented below.
 
 Limitations: needs administrator/root; on Windows it is IPv4-only (the
 attribution table and the relay are IPv4) and x86_64-only (WinDivert ships no
@@ -257,7 +260,7 @@ a log line explaining why.
   on a desktop that ships none of them, pick a detected browser from the
   list instead.
 - macOS compiles but is not exercised in CI.
-- The per-process proxy is TCP-only on Linux and has no macOS backend.
+- The per-process proxy has no macOS backend.
 - **The per-process proxy does not put name resolution into the tunnel.** A
   proxied application still resolves hostnames locally, so
   `mstsc /v:<intranet-host>` / `xfreerdp /v:<intranet-host>` fails unless the
