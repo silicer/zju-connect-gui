@@ -94,6 +94,14 @@ const VPN_SLOT: u32 = 1;
 /// behind with nobody to consume it; without expiry the map would grow forever.
 const PORT_DST_TTL: Duration = Duration::from_secs(60);
 
+/// How long the UDP relay's receive thread waits before re-checking whether it
+/// should stop.
+///
+/// The socket is blocking with this read timeout, so the thread is woken by the
+/// kernel when a datagram arrives and otherwise only wakes this often. It bounds how
+/// long shutdown takes, not how quickly traffic is served.
+const UDP_RELAY_POLL: Duration = Duration::from_millis(250);
+
 /// How long a `tgid` -> name mapping may be reused.
 ///
 /// Deliberately much shorter than [`PORT_DST_TTL`]: a pid is recycled after exit,
@@ -698,10 +706,37 @@ impl PortResolver {
     ///
     /// Not removed: a datagram socket reuses its source port for every packet, so
     /// the record has to survive until the socket dies or the sweep expires it.
-    fn udp_destination(&self, source_port: u16) -> Option<OrigDst> {
-        let guard = self.maps.lock().unwrap_or_else(|e| e.into_inner());
-        let maps = guard.as_ref()?;
-        maps.udp_port_dst.get(&port_key(false, source_port), 0).ok()
+    /// The executable name of a recorded tgid, for the flow's log line.
+    fn process_name(&self, tgid: u32) -> Option<String> {
+        if tgid == 0 {
+            return None;
+        }
+        self.names.name(tgid)
+    }
+
+    /// Restamp a UDP redirect record so it survives the periodic sweep.
+    ///
+    /// `recvmsg4` only runs when the application passes a `msg_name` — i.e. when it
+    /// uses `recvfrom`. A `connect()`ed socket reading with `recv()`/`read()` fires no
+    /// hook at all, so without this the record ages out after
+    /// `PORT_DST_TTL` while the flow is still alive; userspace would then refuse
+    /// every reply and the socket would silently time out.
+    ///
+    /// The write is throttled: a datagram-per-write would contend on the map for
+    /// every packet, while the TTL is measured in tens of seconds.
+    fn refresh_udp_destination(&self, source_port: u16) -> Option<OrigDst> {
+        const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+        let now = monotonic_ns();
+        let mut guard = self.maps.lock().unwrap_or_else(|e| e.into_inner());
+        let maps = guard.as_mut()?;
+        let key = port_key(false, source_port);
+        let mut recorded = maps.udp_port_dst.get(&key, 0).ok()?;
+        let interval = REFRESH_INTERVAL.as_nanos() as u64;
+        if now.saturating_sub(recorded.ts_ns) >= interval {
+            recorded.ts_ns = now;
+            let _ = maps.udp_port_dst.insert(key, recorded, 0);
+        }
+        Some(recorded)
     }
 
     fn policy(&self) -> &ProcessPolicy {
@@ -787,6 +822,17 @@ impl FlowResolver for PortResolver {
             let cookies: Vec<u64> = maps.cookie_dst.keys().filter_map(|key| key.ok()).collect();
             for cookie in cookies {
                 let _ = maps.cookie_dst.remove(&cookie);
+            }
+            // UDP entries live as long as the socket keeps sending, so nothing in the
+            // kernel ever removes them; leaving them behind would make the next
+            // session's relay hand a stale destination to a reused source port.
+            let udp_keys: Vec<u64> = maps
+                .udp_port_dst
+                .keys()
+                .filter_map(|key| key.ok())
+                .collect();
+            for key in udp_keys {
+                let _ = maps.udp_port_dst.remove(&key);
             }
         }
         self.names.clear();
@@ -882,9 +928,14 @@ impl LinuxUdpRelay {
     ) -> Result<Arc<Self>, String> {
         let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
             .map_err(|err| format!("cannot bind the UDP relay socket: {err}"))?;
+        // A *blocking* socket with a read timeout, not a non-blocking one: the receive
+        // thread then sleeps in `recv_from` and is woken by the kernel the moment a
+        // datagram arrives, instead of spinning at 500 wakeups per second (a 2 ms poll)
+        // for the whole session. The timeout is only there so the thread notices
+        // `running` going false.
         socket
-            .set_nonblocking(true)
-            .map_err(|err| format!("cannot make the UDP relay socket non-blocking: {err}"))?;
+            .set_read_timeout(Some(UDP_RELAY_POLL))
+            .map_err(|err| format!("cannot set the UDP relay read timeout: {err}"))?;
         let port = socket
             .local_addr()
             .map_err(|err| format!("cannot read the UDP relay address: {err}"))?
@@ -934,7 +985,11 @@ impl LinuxUdpRelay {
         while self.running.load(Ordering::Acquire) {
             match socket.recv_from(&mut buffer) {
                 Ok((len, peer)) => {
-                    let Some(destination) = self.resolver.udp_destination(peer.port()) else {
+                    // `refresh_udp_destination` also restamps the record: a socket
+                    // reading with `recv()` fires no hook, so this is the only thing
+                    // keeping the mapping alive for the flow's lifetime.
+                    let Some(destination) = self.resolver.refresh_udp_destination(peer.port())
+                    else {
                         self.note_refusal(peer);
                         continue;
                     };
@@ -947,6 +1002,7 @@ impl LinuxUdpRelay {
                     // The datagram is *not* forwarded by the kernel: the hook let this
                     // copy through to our listener instead of to the real server, so
                     // dropping it here is what keeps it inside the tunnel.
+                    let process = self.resolver.process_name(destination.tgid);
                     self.pump.forward(
                         UdpFlowRequest {
                             key: UdpFlowKey {
@@ -954,13 +1010,16 @@ impl LinuxUdpRelay {
                                 target,
                             },
                             target: Target::new(ip, port),
-                            process: None,
+                            process,
                         },
                         &buffer[..len],
                     );
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(2));
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        || err.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    // Nothing arrived within the poll interval: just re-check `running`.
                 }
                 Err(err) => {
                     log::debug!("per-process proxy: UDP relay receive failed: {err}");
@@ -1299,6 +1358,12 @@ impl Sweepable for Inner {
         }
         self.reconcile_vpn_pid();
         self.rescan();
+        // The pump owns the UDP flow table: without this sweep an idle flow is only
+        // released when the table hits `MAX_FLOWS`, and every new flow past that
+        // point has to evict a live one.
+        if let Some(udp) = self.udp.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            udp.pump.sweep();
+        }
     }
 }
 
@@ -1557,23 +1622,37 @@ impl LinuxInterceptor {
         // `sendmsg4` while `UDP_RELAY_PORT` is still unset is harmless (the program
         // returns immediately), but attaching it after a failed start would rewrite
         // `sendto` destinations to a port nothing reads.
-        if udp.is_some() {
-            for name in ["sendmsg4", "recvmsg4", "getpeername4"] {
-                let program: &mut CgroupSockAddr = ebpf
-                    .program_mut(name)
-                    .ok_or_else(|| {
-                        StartError::Platform(format!(
-                            "eBPF program {name} is missing from the object"
-                        ))
-                    })?
-                    .try_into()
-                    .map_err(|err| StartError::Platform(format!("{name}: {err}")))?;
-                program
-                    .load()
-                    .map_err(|err| StartError::Platform(format!("cannot load {name}: {err}")))?;
-                program
-                    .attach(&dir, CgroupAttachMode::AllowMultiple)
-                    .map_err(|err| StartError::Platform(format!("cannot attach {name}: {err}")))?;
+        //
+        // A failure here aborts start-up, so the relay has to be shut down first:
+        // its thread and socket would otherwise outlive the session that refused to
+        // start (the `Arc` is dropped, but the thread owns a duplicate and only
+        // `running`/`stop()` ends it).
+        if let Some(relay) = udp.as_ref() {
+            let mut attach = || -> Result<(), StartError> {
+                for name in ["sendmsg4", "recvmsg4", "getpeername4"] {
+                    let program: &mut CgroupSockAddr = ebpf
+                        .program_mut(name)
+                        .ok_or_else(|| {
+                            StartError::Platform(format!(
+                                "eBPF program {name} is missing from the object"
+                            ))
+                        })?
+                        .try_into()
+                        .map_err(|err| StartError::Platform(format!("{name}: {err}")))?;
+                    program.load().map_err(|err| {
+                        StartError::Platform(format!("cannot load {name}: {err}"))
+                    })?;
+                    program
+                        .attach(&dir, CgroupAttachMode::AllowMultiple)
+                        .map_err(|err| {
+                            StartError::Platform(format!("cannot attach {name}: {err}"))
+                        })?;
+                }
+                Ok(())
+            };
+            if let Err(err) = attach() {
+                relay.stop();
+                return Err(err);
             }
         }
 

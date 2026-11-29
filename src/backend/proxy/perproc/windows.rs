@@ -109,6 +109,20 @@ const DEFERRED_BATCH: usize = 256;
 /// Kept short: the cache is a positive-only hint for *one* connection's packets,
 /// and it is dropped explicitly when a fresh SYN reuses the source port.
 const PID_CACHE_TTL: Duration = Duration::from_secs(5);
+
+/// How long a UDP owner lookup may be reused.
+///
+/// Much shorter than [`PID_CACHE_TTL`]: UDP has no connection to tie the verdict to,
+/// so the entry is only there to keep one `GetExtendedUdpTable` call from being paid
+/// per datagram. A port can genuinely change owner, and the timeout is the only bound
+/// on how long that wrong answer can survive.
+const UDP_CACHE_TTL: Duration = Duration::from_millis(500);
+
+/// How long a pid -> executable name mapping may be reused.
+///
+/// Longer than the owner caches because the value cannot change while the process
+/// lives; the risk is pid reuse after exit, and this is the only bound on it.
+const PID_NAME_TTL: Duration = Duration::from_secs(30);
 /// A flow entry that never got a rule decision is remembered for this long so a
 /// retransmitted SYN does not repeat the lookup.
 const UNKNOWN_TTL: Duration = Duration::from_secs(2);
@@ -195,6 +209,26 @@ impl Address {
         }
         self.set_flag(BIT_TCP_CHECKSUM, protocol == packet::PROTO_TCP);
         self.set_flag(BIT_UDP_CHECKSUM, protocol == packet::PROTO_UDP);
+    }
+
+    /// The interface numbers an injected inbound packet must carry.
+    ///
+    /// `WINDIVERT_ADDRESS.Network.IfIdx` (offset 0) and `SubIfIdx` (offset 4) live at
+    /// the start of `data`. WinDivert's documentation is explicit that an inbound
+    /// injection *assumes* these hold valid interface numbers ("These may be
+    /// retrieved from `WinDivertRecv()`") — with `0/0` the driver rejects the send
+    /// with `ERROR_INVALID_PARAMETER`. TCP never hit this because `reflect()` reuses
+    /// the address the packet was captured with; a synthesised reply has no captured
+    /// address at all, so the interface has to be remembered from the outbound
+    /// datagram and put back here.
+    pub fn interface(&self) -> [u8; 8] {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&self.data[..8]);
+        bytes
+    }
+
+    pub fn set_interface(&mut self, interface: [u8; 8]) {
+        self.data[..8].copy_from_slice(&interface);
     }
 }
 
@@ -432,6 +466,16 @@ type OwnerKey = (IpAddr, u16, IpAddr, u16);
 
 struct ProcessResolver {
     cache: Mutex<HashMap<OwnerKey, PidCacheEntry>>,
+    /// UDP owner lookup, keyed by the local endpoint only (see [`Self::resolve_udp`]).
+    udp_cache: Mutex<HashMap<(IpAddr, u16), PidCacheEntry>>,
+    /// pid -> executable name.
+    ///
+    /// `OpenProcess` + `QueryFullProcessImageNameW` per datagram is two more syscalls
+    /// on the capture path, which serves every process on the machine. The cache is
+    /// safe to keep longer than an owner lookup: a pid's image does not change while
+    /// it lives, and [`Self::sweep`] drops entries so a recycled pid cannot inherit
+    /// the old name for long.
+    names: Mutex<HashMap<u32, (String, Instant)>>,
     own_pid: u32,
 }
 
@@ -439,9 +483,31 @@ impl ProcessResolver {
     fn new() -> Self {
         Self {
             cache: Mutex::new(HashMap::new()),
+            udp_cache: Mutex::new(HashMap::new()),
+            names: Mutex::new(HashMap::new()),
             // SAFETY: no arguments, always succeeds.
             own_pid: unsafe { GetCurrentProcessId() },
         }
+    }
+
+    /// The executable name of `pid`, cached.
+    ///
+    /// Returns `None` when the process has already exited or cannot be opened, which
+    /// is not cached: the caller forwards the datagram either way, and a transient
+    /// failure must not pin the flow to "unknown" for the rest of the session.
+    fn name(&self, pid: u32) -> Option<String> {
+        {
+            let names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((name, at)) = names.get(&pid) {
+                if at.elapsed() < PID_NAME_TTL {
+                    return Some(name.clone());
+                }
+            }
+        }
+        let name = process_name(pid)?;
+        let mut names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        names.insert(pid, (name.clone(), Instant::now()));
+        Some(name)
     }
 
     fn is_self(&self, pid: u32) -> bool {
@@ -488,17 +554,34 @@ impl ProcessResolver {
         Some(pid)
     }
 
-    /// Resolve the owner of a UDP socket by its local port.
+    /// Resolve the owner of a UDP socket by its local endpoint.
     ///
     /// UDP has no four-tuple to key on: an unconnected socket has one local port
     /// and many destinations, and the kernel's UDP table only records
-    /// `(local_addr, local_port, pid)`. There is therefore no 4-tuple cache — the
-    /// table is re-queried because a reused port really does change owner between
-    /// datagrams (a DNS query from a stub resolver that opens/closes a socket per
-    /// lookup is exactly that case).
-    fn resolve_udp(&self, local_port: u16, remote: IpAddr) -> Option<u32> {
-        let _ = remote;
-        query_udp_table(local_port)
+    /// `(local_addr, local_port, pid)`. The result is cached for a much shorter time
+    /// than a TCP owner ([`UDP_CACHE_TTL`]): a port really can change owner between
+    /// datagrams, so the entry is only a way to avoid one syscall per packet, not a
+    /// verdict that may outlive the socket.
+    fn resolve_udp(&self, local: IpAddr, local_port: u16) -> Option<u32> {
+        let key = (local, local_port);
+        {
+            let cache = self.udp_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.get(&key) {
+                if entry.at.elapsed() < UDP_CACHE_TTL && entry.pid != 0 {
+                    return Some(entry.pid);
+                }
+            }
+        }
+        let pid = query_udp_table(local, local_port)?;
+        let mut cache = self.udp_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(
+            key,
+            PidCacheEntry {
+                pid,
+                at: Instant::now(),
+            },
+        );
+        Some(pid)
     }
 
     /// Drop a cached owner, because the connection that owned the source port is
@@ -511,6 +594,12 @@ impl ProcessResolver {
     fn sweep(&self) {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.retain(|_, entry| entry.at.elapsed() < PID_CACHE_TTL);
+        drop(cache);
+        let mut udp_cache = self.udp_cache.lock().unwrap_or_else(|e| e.into_inner());
+        udp_cache.retain(|_, entry| entry.at.elapsed() < UDP_CACHE_TTL);
+        drop(udp_cache);
+        let mut names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        names.retain(|_, (_, at)| at.elapsed() < PID_NAME_TTL);
     }
 }
 
@@ -521,10 +610,39 @@ impl ProcessResolver {
 /// with several rows (one per local address) is resolved to the first non-zero pid
 /// — a single process cannot hold the same port twice without `SO_REUSEADDR`, and
 /// if two processes do, either answer is a coin flip the kernel already made.
-fn query_udp_table(local_port: u16) -> Option<u32> {
+/// Whether a UDP destination should be handed to the SOCKS5 relay.
+///
+/// Mirrors `should_redirect` in the eBPF program so both backends keep the same
+/// policy: port 53 (see the caller), multicast/broadcast and the 0/8 placeholder
+/// block stay direct. Those addresses have no proxied meaning — mDNS, SSDP and the
+/// limited broadcast are link-local discovery, and tunnelling them would silently
+/// break discovery while producing a refused SOCKS5 association per packet.
+fn udp_destination_is_proxyable(destination: IpAddr, destination_port: u16) -> bool {
+    if destination_port == 53 {
+        return false;
+    }
+    match destination {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            // 0/8 is "this network"; 224/4 is multicast; 240/4 is reserved and holds
+            // the limited broadcast address.
+            octets[0] != 0 && octets[0] & 0xf0 != 0xe0 && octets[0] & 0xf0 != 0xf0
+        }
+        // The filter is IPv4-only, so this is unreachable today; being explicit keeps
+        // the policy in one place if IPv6 is ever captured.
+        IpAddr::V6(v6) => !v6.is_unspecified() && !v6.is_multicast() && !v6.is_loopback(),
+    }
+}
+
+fn query_udp_table(local: IpAddr, local_port: u16) -> Option<u32> {
     const RETRIES: usize = 3;
     const SLACK: u32 = 16 * 1024;
 
+    let want_local = match local {
+        IpAddr::V4(v4) => u32::from_ne_bytes(v4.octets()),
+        // The filter is IPv4-only and the table is queried with `AF_INET`.
+        IpAddr::V6(_) => return None,
+    };
     let mut size = 0u32;
     // Size probe: the expected failure is ERROR_INSUFFICIENT_BUFFER.
     unsafe {
@@ -570,6 +688,12 @@ fn query_udp_table(local_port: u16) -> Option<u32> {
         let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), entries) };
         for row in rows {
             if (row.dwLocalPort & 0xFFFF) as u16 != local_port.to_be() {
+                continue;
+            }
+            // A bound socket that has not sent anything yet reports `0.0.0.0` as its
+            // local address; anything else must match exactly, because the same port
+            // can be held on two different interfaces.
+            if row.dwLocalAddr != 0 && row.dwLocalAddr != want_local {
                 continue;
             }
             if row.dwOwningPid != 0 {
@@ -788,6 +912,10 @@ struct Inner {
     /// `None` when the pump could not be created (no runtime handle), in which
     /// case UDP datagrams are forwarded untouched instead of disappearing.
     udp: Option<Arc<UdpPump>>,
+    /// Kept separately from the pump: the capture path records the interface numbers
+    /// of each outbound datagram here, because an inbound injection without them is
+    /// refused by the driver. `None` together with `udp`.
+    udp_sink: Option<Arc<WindowsUdpSink>>,
     /// UDP datagrams handed to the pump, and replies injected back. Diagnostics
     /// only; the pump keeps the per-flow counters.
     udp_sent: AtomicU64,
@@ -832,21 +960,24 @@ impl WindowsInterceptor {
 
         let divert = Arc::new(divert);
         let replied = Arc::new(AtomicU64::new(0));
-        // The pump needs the WinDivert handle to inject replies, and the handle is
-        // owned by `Divert`, so the sink is built here rather than by the caller.
+        // The sink is built here rather than by the caller because it needs the
+        // WinDivert handle, which `Divert` owns. It is also kept separately so the
+        // capture path can hand it the interface numbers of each outbound datagram —
+        // the reply cannot be injected without them.
+        let udp_sink = udp_runtime
+            .as_ref()
+            .map(|_| Arc::new(WindowsUdpSink::new(divert.clone(), replied.clone())));
         // Without a runtime handle (a caller that is not on the GUI runtime) UDP
         // simply stays unproxied instead of the whole session failing.
-        let udp = udp_runtime.map(|runtime| {
-            UdpPump::new_with_runtime(
+        let udp = match (udp_runtime, udp_sink.clone()) {
+            (Some(runtime), Some(sink)) => Some(UdpPump::new_with_runtime(
                 Proxy::new(socks_bind),
-                Arc::new(WindowsUdpSink {
-                    divert: divert.clone(),
-                    replied: replied.clone(),
-                }),
+                sink,
                 observer.clone(),
                 runtime,
-            )
-        });
+            )),
+            _ => None,
+        };
 
         let inner = Arc::new(Inner {
             divert,
@@ -862,6 +993,7 @@ impl WindowsInterceptor {
             unidentified: AtomicU64::new(0),
             duplicate_syn: AtomicU64::new(0),
             udp,
+            udp_sink,
             udp_sent: AtomicU64::new(0),
             udp_replied: replied,
         });
@@ -999,6 +1131,41 @@ impl Drop for WindowsInterceptor {
 struct WindowsUdpSink {
     divert: Arc<Divert>,
     replied: Arc<AtomicU64>,
+    /// Interface numbers seen on the outbound datagrams of each client, so an
+    /// inbound injection can name the interface the application actually uses.
+    interfaces: Mutex<HashMap<SocketAddr, [u8; 8]>>,
+    /// Injections the driver refused, so a persistent failure is visible in the log
+    /// instead of being counted as a successful reply.
+    failed: AtomicU64,
+}
+
+impl WindowsUdpSink {
+    fn new(divert: Arc<Divert>, replied: Arc<AtomicU64>) -> Self {
+        Self {
+            divert,
+            replied,
+            interfaces: Mutex::new(HashMap::new()),
+            failed: AtomicU64::new(0),
+        }
+    }
+
+    /// Forget interfaces once the table has grown large.
+    ///
+    /// A UDP client keeps its source port for the life of its socket and the relay's
+    /// flow table expires at the same idle timeout, so a coarse prune when the map is
+    /// big is sufficient; tracking a timestamp per entry would only add work to the
+    /// capture path.
+    fn sweep(&self) {
+        let mut guard = self.interfaces.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 1024 {
+            guard.clear();
+        }
+    }
+
+    fn remember_interface(&self, client: SocketAddr, interface: [u8; 8]) {
+        let mut guard = self.interfaces.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(client, interface);
+    }
 }
 
 impl udp::UdpSink for WindowsUdpSink {
@@ -1022,8 +1189,28 @@ impl udp::UdpSink for WindowsUdpSink {
         // application packet and the filter would capture it again.
         addr.set_outbound(false);
         addr.set_checksums_valid(false, packet::PROTO_UDP);
-        self.divert.send(&datagram, datagram.len() as u32, &addr);
-        self.replied.fetch_add(1, Ordering::Relaxed);
+        // Without the interface the send is refused outright; the value comes from
+        // the datagram this client sent, which is the only place it is known.
+        if let Some(interface) = self
+            .interfaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&client)
+            .copied()
+        {
+            addr.set_interface(interface);
+        }
+        if self.divert.send(&datagram, datagram.len() as u32, &addr) {
+            self.replied.fetch_add(1, Ordering::Relaxed);
+        } else {
+            let failed = self.failed.fetch_add(1, Ordering::Relaxed) + 1;
+            if failed == 1 || failed.is_multiple_of(1000) {
+                log::warn!(
+                    "per-process proxy: the driver refused {failed} UDP replies so far \
+                     (last one to {client}); the application will see those datagrams as lost"
+                );
+            }
+        }
     }
 }
 
@@ -1037,6 +1224,9 @@ impl Sweepable for SweepHandle {
         self.inner.resolver.sweep();
         if let Some(udp) = &self.inner.udp {
             udp.sweep();
+        }
+        if let Some(sink) = &self.inner.udp_sink {
+            sink.sweep();
         }
     }
 }
@@ -1193,6 +1383,19 @@ impl Inner {
             self.divert.send(packet, packet.len() as u32, addr);
             return;
         };
+        // Keep the destinations that must not go through the tunnel, in lockstep
+        // with `should_redirect` on the Linux side:
+        //  - port 53: the SOCKS5 server would dial the resolver through the tunnel,
+        //    and zju-connect refuses destinations outside the sangfor resource
+        //    whitelist, so a refused association turns into a resolver timeout —
+        //    worse than the local resolution the README documents.
+        //  - multicast/broadcast and 0/8: mDNS (`224.0.0.251:5353`), SSDP
+        //    (`239.255.255.250:1900`) and `255.255.255.255` have no proxy meaning;
+        //    swallowing them silently breaks discovery and name resolution.
+        if !udp_destination_is_proxyable(info.destination, info.destination_port) {
+            self.divert.send(packet, packet.len() as u32, addr);
+            return;
+        }
         // Never capture the relay's own traffic, the VPN client's tunnel, or
         // anything loopback; the filter already hides loopback, this covers a
         // non-loopback SOCKS endpoint.
@@ -1208,10 +1411,7 @@ impl Inner {
             remote: info.destination,
             remote_port: info.destination_port,
         };
-        let pid = match self
-            .resolver
-            .resolve_udp(info.source_port, info.destination)
-        {
+        let pid = match self.resolver.resolve_udp(info.source, info.source_port) {
             Some(pid) => pid,
             None => {
                 // Not attributable yet: forward, and let the next datagram of the
@@ -1225,7 +1425,7 @@ impl Inner {
             self.divert.send(packet, packet.len() as u32, addr);
             return;
         }
-        let Some(name) = process_name(pid) else {
+        let Some(name) = self.resolver.name(pid) else {
             self.divert.send(packet, packet.len() as u32, addr);
             return;
         };
@@ -1239,6 +1439,12 @@ impl Inner {
         };
         let payload = &packet[info.transport_offset + 8..info.total_len];
         self.udp_sent.fetch_add(1, Ordering::Relaxed);
+        // Remember which interface the datagram left on. The reply is synthesized from
+        // scratch, so this capture is the only place the inbound injection can learn
+        // the interface numbers it must carry — with `0/0` the driver rejects it.
+        if let Some(sink) = self.udp_sink.as_ref() {
+            sink.remember_interface(key.client, addr.interface());
+        }
         udp.forward(
             UdpFlowRequest {
                 key,
@@ -1431,7 +1637,7 @@ impl Inner {
             self.divert.send(packet, packet.len() as u32, addr);
             return true;
         }
-        let Some(name) = process_name(pid) else {
+        let Some(name) = self.resolver.name(pid) else {
             self.unidentified.fetch_add(1, Ordering::Relaxed);
             self.divert.send(packet, packet.len() as u32, addr);
             return true;

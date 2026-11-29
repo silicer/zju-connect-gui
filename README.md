@@ -175,12 +175,13 @@ on Linux (the eBPF hook rewrites the destination to loopback up front).
   `WinDivertHelperCalcChecksums`). A connection that cannot be attributed to a
   process is forwarded unchanged rather than dropped.
 - **Linux** (`perproc/linux.rs` + the `ebpf/` crate): the aya-loaded eBPF object
-  holds two cgroup socket-address programs, one sockops program and three
+  holds five cgroup socket-address programs, one sockops program and three
   scheduler tracepoints.
   `cgroup/connect4` and `cgroup/connect6` rewrite TCP `connect()` destinations to
   the loopback relay; `sockops/TCP_CONNECT_CB` records the original destination
   under the freshly-assigned source port (the `connect` hooks run before the port
-  exists, so the mapping has to be written later). The tracepoints keep the
+  exists, so the mapping has to be written later). The three UDP programs are
+  described below. The tracepoints keep the
   allowlist current between scans: `sched_process_exec` pushes the new thread
   group through a ring buffer that a dedicated thread wakes on immediately, so a
   program is proxied from its very first connection; `sched_process_exit` removes
@@ -235,9 +236,12 @@ off-the-shelf proxifiers:
   key: the `connect` hook fires before the kernel assigns one and the `sendmsg`
   hook is skipped for a socket that already called `connect()`, so
   `connect4` reserves a port itself with `bpf_bind` from a dedicated range
-  (61000-61999) and the reply is restored by `recvmsg4`/`getpeername4`.
-  Port 53 is deliberately exempt: proxying a DNS query would make the SOCKS5
-  server dial the resolver outside the sangfor whitelist and get the whole
+  (61000-61999); unconnected `sendto` sockets go through `cgroup/sendmsg4`
+  instead, where the kernel has already autobound a port. Replies are restored by
+  `cgroup/recvmsg4` and `cgroup/getpeername4`, so `getpeername()` still reports the
+  real server (a QUIC stack validates it).
+  Port 53 is deliberately exempt on both platforms: proxying a DNS query would make
+  the SOCKS5 server dial the resolver outside the sangfor whitelist and get the whole
   tunnel shut down, which is worse than the local resolution documented below.
 
 Limitations: needs administrator/root; on Windows it is IPv4-only (the
@@ -268,11 +272,15 @@ a log line explaining why.
   real gap versus a TUN-mode launch, where DNS is hijacked through the tunnel
   interface.
 
-  It cannot be closed the way the previous integration did it: that relied on a
-  patched proxifier that redirected the listed processes' UDP port 53, and
-  `perproc` has no UDP path at all (the relay is a TCP SOCKS5 relay, and on
-  Windows the capture filter is `tcp` only). What a fix needs, and why it is
-  deferred rather than half-done:
+  It is not closed by having a UDP path: both backends proxy UDP now (see below),
+  but **port 53 is deliberately left direct** on both. The reason is the SOCKS5
+  server, not the interceptor: proxying a DNS query would make zju-connect dial the
+  resolver through the tunnel, and it refuses any destination outside the sangfor
+  resource whitelist (a non-whitelisted destination terminates the whole L3 tunnel
+  with a `SHUTDOWN` command). The association would be rejected and a rejected UDP
+  associate turns into a resolver *timeout*, which is strictly worse than the local
+  resolution this section documents. What a fix needs, and why it is deferred
+  rather than half-done:
 
   1. `-dns-server-bind <loopback addr>` on the core. The core's own DNS server is
      the only resolver in this app that answers through the tunnel in proxy-only
@@ -286,13 +294,15 @@ a log line explaining why.
      answer a stub resolver caches as "no such name". Redirecting only after a
      real answer has been observed is what keeps a failed tunnel from poisoning
      the resolver cache.
-  3. A **UDP redirect**, which is the expensive part. On Linux the cgroup
-     `connect4` hook fires for `connect()` on a `SOCK_DGRAM` socket as well, so a
-     port-53 arm could rewrite the destination to a loopback UDP relay that
-     forwards to the core's DNS server; that is a new relay (the existing one is
-     TCP) plus a second arm in the eBPF program. Windows has no equivalent: the
-     WinDivert filter would have to capture UDP, and the relay would need a
-     second listener, so it is a separate piece of work per platform.
+  3. A **third relay arm** pointing at the core's listener instead of the SOCKS5
+     server, on both platforms. The UDP plumbing (hook arm, flow table, reply
+     injection) already exists on both; what is missing is a UDP relay that
+     forwards to `127.0.0.1:<core DNS port>` and a second destination arm for the
+     hooks — the Linux `sendmsg4`/`connect4` path would send it to a different
+     loopback port, and the Windows `handle_udp` path would hand it to a second
+     pump. The eBPF side already has the shape it needs: `UDP_RELAY_PORT` is a
+     single slot, so a `DNS_RELAY_PORT` slot plus a port-53 arm in `redirect_udp`
+     is the whole kernel change.
   4. A decision about scope: redirecting *all* port 53 or only the allowlisted
      processes', and whether a truncated UDP answer may be retried over TCP 53
      (the core's listener is UDP-only, so hijacking the TCP retry would turn a

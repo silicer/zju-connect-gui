@@ -13,7 +13,7 @@
 //! the replies out through [`UdpSink`].
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -43,11 +43,15 @@ pub const OUTBOX_CAPACITY: usize = 256;
 
 /// Longest datagram we forward.
 ///
-/// The SOCKS5 header takes up to 22 bytes out of a 65535-byte datagram, and a UDP
-/// payload that large is already beyond any path MTU we will ever see. Dropping it
-/// is better than fragmenting a SOCKS5 datagram, which RFC 1928 has no way to
-/// express without the `FRAG` field this client refuses to use.
-pub const MAX_DATAGRAM: usize = 65_507;
+/// The largest UDP payload any IP packet can carry is 65507 bytes (65535 minus the
+/// 20-byte IPv4 and 8-byte UDP headers), but that is the *payload we forward*; the
+/// datagram we send to the SOCKS5 relay carries a destination header in front of it.
+/// The limit therefore has to leave room for [`socks5::UDP_HEADER_MAX`], or every
+/// maximum-size datagram fails with `EMSGSIZE` at `send()` instead of being reported
+/// as too large. A UDP payload that big is already beyond any path MTU we will ever
+/// see, and dropping it is better than fragmenting a SOCKS5 datagram, which RFC 1928
+/// has no way to express without the `FRAG` field this client refuses to use.
+pub const MAX_DATAGRAM: usize = 65_507 - socks5::UDP_HEADER_MAX;
 
 /// Identity of one UDP flow.
 ///
@@ -99,6 +103,9 @@ struct FlowHandle {
     outbox: mpsc::Sender<Vec<u8>>,
     last_used: Arc<AtomicU64>,
     task: tokio::task::JoinHandle<()>,
+    /// Identifies this particular flow, so a finishing task only removes its own
+    /// entry and never the replacement `forward` installed for the same key.
+    seq: u64,
 }
 
 /// Relays UDP flows through the SOCKS5 proxy.
@@ -110,6 +117,8 @@ pub struct UdpPump {
     observer: Arc<dyn RelayObserver>,
     stats: UdpStats,
     shutdown: watch::Sender<bool>,
+    /// Monotonic flow id, so `FlowGuard` can tell its own entry from a replacement.
+    next_seq: AtomicU64,
 }
 
 impl UdpPump {
@@ -146,6 +155,7 @@ impl UdpPump {
             observer,
             stats: UdpStats::default(),
             shutdown,
+            next_seq: AtomicU64::new(1),
         })
     }
 
@@ -192,11 +202,13 @@ impl UdpPump {
         // task has exactly one send route.
         let _ = outbox.try_send(payload.to_vec());
         let last_used = Arc::new(AtomicU64::new(now));
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let task = self.runtime.spawn(run_flow(
             self.clone(),
             request.clone(),
             rx,
             last_used.clone(),
+            seq,
         ));
         flows.insert(
             request.key,
@@ -204,35 +216,54 @@ impl UdpPump {
                 outbox,
                 last_used,
                 task,
+                seq,
             },
         );
+    }
+
+    /// Drop a flow's table entry when its task ends.
+    ///
+    /// Without this the entry survives until the idle sweep, i.e. for up to
+    /// [`FLOW_IDLE_TIMEOUT`], and counts against [`MAX_FLOWS`] the whole time — after
+    /// a burst of failures the table is full of dead entries and every new datagram
+    /// has to evict a live flow.
+    ///
+    /// Only *this* flow's entry is removed: `forward` replaces a poisoned entry with a
+    /// fresh one under the same key, so a task that ends afterwards must not delete
+    /// its successor.
+    fn forget_flow(&self, key: UdpFlowKey, seq: u64) {
+        let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+        if flows.get(&key).is_some_and(|handle| handle.seq == seq) && flows.remove(&key).is_some() {
+            self.stats.closed.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Close flows idle for longer than [`FLOW_IDLE_TIMEOUT`].
     ///
     /// Driven by the per-process proxy's existing sweep, so it only reads atomic
     /// timestamps and aborts tasks.
+    ///
+    /// The scan and the removal happen under **one** lock. Collecting expired keys
+    /// first and deleting them afterwards leaves a window in which `forward` can
+    /// install a fresh flow for the same key with an up-to-date timestamp — the
+    /// deferred delete would then abort a flow that just carried a datagram, which
+    /// looks to the application like a random packet loss.
     pub fn sweep(&self) {
         let idle_ms = FLOW_IDLE_TIMEOUT.as_millis() as u64;
         let now = monotonic_ms();
-        let mut expired = Vec::new();
-        {
-            let flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
-            for (key, handle) in flows.iter() {
-                if now.saturating_sub(handle.last_used.load(Ordering::Relaxed)) >= idle_ms {
-                    expired.push(*key);
-                }
-            }
-        }
-        if expired.is_empty() {
-            return;
-        }
         let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
-        for key in expired {
-            if let Some(handle) = flows.remove(&key) {
-                handle.task.abort();
-                self.stats.closed.fetch_add(1, Ordering::Relaxed);
+        let mut closed = 0u64;
+        flows.retain(|_, handle| {
+            if now.saturating_sub(handle.last_used.load(Ordering::Relaxed)) < idle_ms {
+                return true;
             }
+            handle.task.abort();
+            closed += 1;
+            false
+        });
+        drop(flows);
+        if closed > 0 {
+            self.stats.closed.fetch_add(closed, Ordering::Relaxed);
         }
     }
 
@@ -278,13 +309,32 @@ fn evict_least_recently_used(
     }
 }
 
+/// Removes a flow's table entry when its task ends, however it ends.
+struct FlowGuard {
+    pump: Arc<UdpPump>,
+    key: UdpFlowKey,
+    seq: u64,
+}
+
+impl Drop for FlowGuard {
+    fn drop(&mut self) {
+        self.pump.forget_flow(self.key, self.seq);
+    }
+}
+
 /// One flow: a SOCKS5 association plus a socket exchanging datagrams with it.
 async fn run_flow(
     pump: Arc<UdpPump>,
     request: UdpFlowRequest,
     mut outbox: mpsc::Receiver<Vec<u8>>,
     last_used: Arc<AtomicU64>,
+    seq: u64,
 ) {
+    let _guard = FlowGuard {
+        pump: pump.clone(),
+        key: request.key,
+        seq,
+    };
     let mut association = match UdpAssociation::open(&pump.proxy).await {
         Ok(association) => association,
         Err(err) => {
@@ -292,7 +342,15 @@ async fn run_flow(
             return;
         }
     };
-    let socket = match UdpSocket::bind((IpAddr::from([0u8; 4]), 0)).await {
+    // Match the relay's address family: an IPv4 socket cannot `connect()` to an
+    // IPv6 relay endpoint, and `UdpPump` does not know which family the SOCKS5
+    // listener answers on until the association is open.
+    let bind: SocketAddr = if association.relay().is_ipv6() {
+        SocketAddr::from(([0u8; 16], 0))
+    } else {
+        SocketAddr::from(([0u8; 4], 0))
+    };
+    let socket = match UdpSocket::bind(bind).await {
         Ok(socket) => socket,
         Err(err) => {
             pump.note_failure(&request, format!("cannot open a UDP socket: {err}"));
@@ -408,6 +466,7 @@ fn monotonic_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::IpAddr;
 
     /// Records what the pump tried to hand back to the application.
     #[derive(Default)]
@@ -685,6 +744,47 @@ mod tests {
         pump.forward(request(50_005, "10.1.2.3:53"), &huge);
         assert_eq!(pump.stats().dropped.load(Ordering::Relaxed), 1);
         assert_eq!(pump.flow_count(), 0, "an oversized datagram opens no flow");
+        pump.stop();
+    }
+
+    #[test]
+    fn the_datagram_limit_leaves_room_for_the_socks5_header() {
+        // A SOCKS5 UDP request prepends a header, so a payload of exactly the IP
+        // maximum would make the datagram we send larger than 65507 and fail with
+        // EMSGSIZE instead of being rejected up front.
+        assert_eq!(MAX_DATAGRAM, 65_507 - socks5::UDP_HEADER_MAX);
+        let target = Target::new(IpAddr::from([10, 1, 2, 3]), 3389);
+        let framed = socks5::encode_datagram(&target, &vec![0u8; MAX_DATAGRAM]);
+        assert!(
+            framed.len() <= 65_507,
+            "the framed datagram must still fit in one IP packet"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finished_flow_releases_its_table_entry() {
+        let sink = Arc::new(RecordingSink::default());
+        let observer = Arc::new(RecordingObserver::default());
+        // Nothing listens here, so `run_flow` fails during the association and ends;
+        // the table entry must go with it instead of waiting for the idle sweep.
+        let dead = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        let pump = UdpPump::new(Proxy::new(dead), sink.clone(), observer.clone());
+        pump.forward(request(50_006, "10.1.2.3:5353"), b"hello");
+        assert_eq!(pump.flow_count(), 1, "the flow is installed synchronously");
+        for _ in 0..100 {
+            if pump.flow_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            pump.flow_count(),
+            0,
+            "a dead flow must not hold a MAX_FLOWS slot for the whole idle timeout"
+        );
         pump.stop();
     }
 

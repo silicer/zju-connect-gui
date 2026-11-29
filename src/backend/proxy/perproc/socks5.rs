@@ -1,8 +1,8 @@
 //! Minimal SOCKS5 client (RFC 1928, plus the RFC 1929 username/password method).
 //!
-//! TCP `CONNECT` only, which is all the per-process proxy needs on either
-//! platform. We speak the protocol directly instead of pulling in a client
-//! crate for two reasons:
+//! Two commands: TCP `CONNECT`, and `UDP ASSOCIATE` — which opens a control
+//! connection plus a UDP relay endpoint that datagrams are framed for. We speak the
+//! protocol directly instead of pulling in a client crate for two reasons:
 //!
 //! * the only peer is zju-connect's own SOCKS5 listener, whose behaviour we
 //!   need to second-guess (it answers *errors* only, so a failed CONNECT is

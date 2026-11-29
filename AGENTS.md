@@ -63,9 +63,10 @@ src/
         udp.rs                 per-flow UDP pump over SOCKS5 associations
         packet.rs              IPv4/IPv6 TCP/UDP parse, rewrite, build
         windows.rs             WinDivert capture, SYN reflection (x86_64)
-        linux.rs               aya loader: cgroup/connect4+connect6+sockops
-                               plus connect4/sendmsg4/recvmsg4/getpeername4 for
-                               UDP and the userspace datagram relay
+        linux.rs               aya loader: connect4+connect6 (TCP), connect4+
+                               sendmsg4+recvmsg4+getpeername4 (UDP), sockops and
+                               three sched tracepoints, plus the userspace
+                               datagram relay
         ebpf/                  #![no_std] eBPF crate (workspace member)
       windivert.rs             WinDivert kernel driver ensure/install/start
                                (Windows only, no-op elsewhere)
