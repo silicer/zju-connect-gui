@@ -33,19 +33,11 @@ pub use desktop_impl::TrayController;
 
 fn open_web_ui(port: u16, token: &str) {
     let url = format!("http://localhost:{port}/?token={token}");
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("rundll32")
-            .arg("url.dll,FileProtocolHandler")
-            .arg(&url)
-            .spawn();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(&url).spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+    // Shared launcher: this process usually runs elevated, and a browser started as
+    // root is refused on Unix (and gets a High-integrity token on Windows). It also
+    // reaps the launcher so clicking the tray icon does not leave `<defunct>`
+    // processes behind. The token is never logged.
+    if let Err(err) = zju_connect_gui::backend::external_links::open_url_in_default_browser(&url) {
+        log::warn!("could not open the web UI from the tray: {err}");
     }
 }

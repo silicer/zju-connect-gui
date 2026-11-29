@@ -549,6 +549,11 @@ enum PickerOutcome {
     Cancelled,
     /// The user picked a file.
     Selected(String),
+    /// The helper is installed and ran, but failed for a reason other than a
+    /// cancellation — a missing display, an unreachable session bus, a broken
+    /// installation. Reported instead of being mistaken for a cancel, which looked
+    /// like "the button does nothing".
+    Failed(String),
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -556,14 +561,32 @@ impl PickerOutcome {
     fn from_output(result: std::io::Result<std::process::Output>) -> Self {
         match result {
             Err(_) => PickerOutcome::Missing,
-            Ok(output) => {
-                let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if output.status.success() && !text.is_empty() {
-                    PickerOutcome::Selected(text)
-                } else {
-                    PickerOutcome::Cancelled
-                }
-            }
+            Ok(output) => Self::classify(output.status.success(), &output.stdout, &output.stderr),
+        }
+    }
+
+    /// Turn one helper's exit status and output into an outcome.
+    ///
+    /// Split out from [`Self::from_output`] so the classification can be tested
+    /// without spawning a dialog.
+    fn classify(success: bool, stdout: &[u8], stderr: &[u8]) -> Self {
+        let text = String::from_utf8_lossy(stdout).trim().to_string();
+        if success {
+            // Exit 0 without a selection: the dialog was dismissed.
+            return if text.is_empty() {
+                PickerOutcome::Cancelled
+            } else {
+                PickerOutcome::Selected(text)
+            };
+        }
+        // `zenity` exits 1 on "cancel" but also on an error, and `kdialog`/`yad`
+        // do the same; anything on stderr is the only way to tell them apart. A
+        // cancelled dialog is silent, a broken one explains itself.
+        let reason = String::from_utf8_lossy(stderr).trim().to_string();
+        if reason.is_empty() {
+            PickerOutcome::Cancelled
+        } else {
+            PickerOutcome::Failed(reason)
         }
     }
 }
@@ -643,6 +666,12 @@ fn macos_picker() -> Result<Option<String>, String> {
         .map_err(|e| format!("无法启动 macOS 文件对话框: {e}"))?;
     match PickerOutcome::from_output(Ok(output)) {
         PickerOutcome::Selected(path) => Ok(Some(path)),
+        // `osascript` reports a dismissed dialog as exit code 1 with
+        // `execution error: User canceled. (-128)` on stderr, which the generic
+        // classifier ranks as a failure because the Linux helpers use stderr the
+        // other way round.
+        PickerOutcome::Failed(reason) if reason.contains("(-128)") => Ok(None),
+        PickerOutcome::Failed(reason) => Err(format!("无法打开 macOS 文件对话框: {reason}")),
         _ => Ok(None),
     }
 }
@@ -660,12 +689,34 @@ fn linux_picker() -> Result<Option<String>, String> {
         ("kdialog", &["--getopenfilename", ".", "--title", TITLE]),
         ("yad", &["--file", "--title", TITLE]),
     ];
+    let mut failure: Option<String> = None;
     for (tool, args) in helpers {
-        match PickerOutcome::from_output(std::process::Command::new(tool).args(args).output()) {
+        let mut command = std::process::Command::new(tool);
+        command.args(args);
+        // Same de-elevation as `external_links::spawn_program`: this GUI usually
+        // runs as root (TUN mode and the per-process proxy require it), and a
+        // `zenity`/`kdialog`/`yad` started as root cannot reach the compositor or
+        // the session bus under Wayland — it exits non-zero without ever showing a
+        // window. A failure to de-escalate is not fatal here: a dialog that still
+        // manages to connect to the display is better than no browse button.
+        if let Err(err) = crate::backend::external_links::deescalate(&mut command) {
+            log::warn!("file picker will run with inherited privileges ({err})");
+        }
+        match PickerOutcome::from_output(command.output()) {
             PickerOutcome::Selected(path) => return Ok(Some(path)),
             PickerOutcome::Cancelled => return Ok(None),
             PickerOutcome::Missing => continue,
+            PickerOutcome::Failed(reason) => {
+                // Remember the first real failure and keep looking: the next helper
+                // may well work (kdialog and yad need no GTK, for instance).
+                failure.get_or_insert(reason);
+            }
         }
+    }
+    if let Some(reason) = failure {
+        return Err(format!(
+            "文件选择工具无法启动（{reason}），请改用下方检测列表或手动填写路径"
+        ));
     }
     Err("未找到可用的文件选择工具（zenity/kdialog/yad），请改用下方检测列表或手动填写路径".into())
 }
@@ -762,6 +813,34 @@ mod tests {
         // Every reported path must exist and be classifiable.
         for b in &browsers {
             assert!(Path::new(&b.path).is_file(), "{}", b.path);
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn picker_outcomes_distinguish_cancel_from_a_broken_dialog() {
+        // Cancelled dialogs are silent; a helper that cannot reach the display or
+        // the session bus explains itself on stderr. Reporting both as a cancel is
+        // what made the browse button look dead.
+        assert!(matches!(
+            PickerOutcome::classify(false, b"", b""),
+            PickerOutcome::Cancelled
+        ));
+        assert!(matches!(
+            PickerOutcome::classify(true, b"", b""),
+            PickerOutcome::Cancelled
+        ));
+        assert!(matches!(
+            PickerOutcome::classify(true, b"/usr/bin/firefox\n", b""),
+            PickerOutcome::Selected(path) if path == "/usr/bin/firefox"
+        ));
+        match PickerOutcome::classify(
+            false,
+            b"",
+            b"Unable to init server: Could not connect: Connection refused\n",
+        ) {
+            PickerOutcome::Failed(reason) => assert!(reason.contains("Connection refused")),
+            _ => panic!("a helper that explains itself is not a cancel"),
         }
     }
 }

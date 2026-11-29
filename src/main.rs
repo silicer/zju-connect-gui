@@ -284,7 +284,10 @@ async fn async_main(relaunch: ElevatedRelaunchArgs) -> Result<(), Box<dyn std::e
 
     // ── Graceful shutdown ────────────────────────────────────────
     log::info!("stopping proxy before exit");
-    if manager.is_running() {
+    // Not `is_running()`: a session that ended on its own already cleared that
+    // flag, but its child, its interceptor and its relay listener may still be
+    // there. Skipping `stop()` in that state leaks the VPN client past exit.
+    if manager.needs_cleanup() {
         if let Err(err) = manager.stop() {
             log::warn!("manager.stop returned {err}");
         }
@@ -342,19 +345,11 @@ fn open_browser(port: u16, token: &str) {
     // The token is intentionally not logged: it would end up in terminal
     // history and journald.
     log::info!("opening browser at http://localhost:{port}");
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("rundll32")
-            .arg("url.dll,FileProtocolHandler")
-            .arg(&url)
-            .spawn();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(&url).spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+    // Go through the shared launcher rather than spawning a browser here: this
+    // process is usually elevated, and a browser started as root refuses to run on
+    // Unix and gets a High-integrity token on Windows. It also reaps the launcher,
+    // which would otherwise linger as `<defunct>` after every click.
+    if let Err(err) = zju_connect_gui::backend::external_links::open_url_in_default_browser(&url) {
+        log::warn!("could not open the web UI in a browser: {err}");
     }
 }

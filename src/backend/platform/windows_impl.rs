@@ -217,8 +217,8 @@ pub fn spawn_unelevated(program: &str, argv: &[String]) -> Result<(), String> {
         DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_DUPLICATE,
     };
     use windows::Win32::System::Threading::{
-        CreateProcessWithTokenW, GetCurrentProcessId, LOGON_WITH_PROFILE, PROCESS_CREATION_FLAGS,
-        PROCESS_INFORMATION, STARTUPINFOW,
+        CreateProcessWithTokenW, GetCurrentProcessId, CREATE_UNICODE_ENVIRONMENT,
+        LOGON_WITH_PROFILE, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
 
@@ -281,17 +281,48 @@ pub fn spawn_unelevated(program: &str, argv: &[String]) -> Result<(), String> {
             ..Default::default()
         };
         let mut info = PROCESS_INFORMATION::default();
+        // Build the environment from the *target* token instead of inheriting ours.
+        // With over-the-shoulder UAC (a standard user typing an administrator's
+        // password) the duplicated token is the standard user's, but our own
+        // environment still carries the administrator's `USERPROFILE`, `LOCALAPPDATA`
+        // and `TEMP` — the browser would then write its profile into a directory it
+        // cannot reach. `CreateEnvironmentBlock` derives it from the token instead;
+        // when it fails we fall back to inheritance, which is what the old code did.
+        let mut environment: *mut core::ffi::c_void = std::ptr::null_mut();
+        let environment_created = windows::Win32::System::Environment::CreateEnvironmentBlock(
+            &mut environment,
+            primary,
+            false,
+        )
+        .is_ok()
+            && !environment.is_null();
+        let environment_ptr = if environment_created {
+            Some(environment as *const core::ffi::c_void)
+        } else {
+            None
+        };
+        let creation_flags = if environment_created {
+            CREATE_UNICODE_ENVIRONMENT
+        } else {
+            PROCESS_CREATION_FLAGS(0)
+        };
         let created = CreateProcessWithTokenW(
             primary,
             LOGON_WITH_PROFILE,
             PCWSTR(program_w.as_ptr()),
             windows::core::PWSTR(command_line_w.as_mut_ptr()),
-            PROCESS_CREATION_FLAGS(0),
-            None,
+            creation_flags,
+            environment_ptr,
             PCWSTR::null(),
             &startup,
             &mut info,
         );
+        if environment_created {
+            // Only destroy the block we created; `None` above means we never did.
+            let _ = windows::Win32::System::Environment::DestroyEnvironmentBlock(
+                environment as *const core::ffi::c_void,
+            );
+        }
         let _ = CloseHandle(primary);
         created
             .map_err(|err| format!("cannot start {program} with the desktop shell token: {err}"))?;

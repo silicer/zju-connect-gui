@@ -308,9 +308,17 @@ impl State {
 /// emitted and the frontend only re-reads `/api/status` when the SSE stream
 /// reconnects, so a failure would stay invisible (green session, traffic going
 /// out directly) until the user reloaded the page.
+///
+/// A failure is dropped when the session has ended in the meantime: `stop()` may
+/// have run while the caller was still assembling its message, and recording it
+/// afterwards would re-raise a warning on a session that is already stopped (the
+/// status endpoint would keep reporting a failure that no longer exists).
 fn note_process_proxy_error(inner: &Arc<Inner>, error: Option<String>) {
     {
         let mut state = inner.state.lock().expect("state mutex poisoned");
+        if error.is_some() && !state.session_active {
+            return;
+        }
         match &error {
             Some(reason) => state.record_process_proxy_error(reason.clone()),
             None => state.process_proxy_error = None,
@@ -415,6 +423,17 @@ impl ProxyManager {
             .session_active
     }
 
+    /// Is there anything left that shutdown has to tear down?
+    ///
+    /// `is_running()` alone is not enough: a session that ended on its own (the
+    /// child exited while awaiting input) sets `session_active = false` *before*
+    /// the teardown finishes, so a shutdown racing it would skip `stop()` and leave
+    /// the interceptor, the relay listener and the VPN client behind.
+    pub fn needs_cleanup(&self) -> bool {
+        let state = self.inner.state.lock().expect("state mutex poisoned");
+        state.session_active || state.child_pid.is_some() || state.process_proxy.is_some()
+    }
+
     pub fn start(&self, options: LaunchOptions) -> Result<(), StartError> {
         use crate::backend::launch_options::normalize_launch_options;
         let mut options = normalize_launch_options(options);
@@ -453,7 +472,7 @@ impl ProxyManager {
         }
 
         // Acquire session_active and bump generation atomically.
-        {
+        let leftover = {
             let mut state = self.inner.state.lock().expect("state mutex poisoned");
             if state.child_pid.is_some() {
                 return Err(StartError::AlreadyRunning);
@@ -461,7 +480,17 @@ impl ProxyManager {
             state.retry_generation = state.retry_generation.wrapping_add(1);
             state.cancel_retry();
             state.cancel_delayed_eip();
-        }
+            // Defensive: a previous session that ended without `stop()` (an exit
+            // while awaiting input, a failed start) must not leave an interceptor
+            // behind. `start_process_proxy` would see it as already installed, reuse
+            // a process list that may have been edited since, and point it at a
+            // SOCKS5 listener that is about to be replaced.
+            (
+                state.process_proxy.take(),
+                state.process_proxy_handle.take(),
+            )
+        };
+        stop_process_proxy(leftover.0, leftover.1);
 
         let captcha_path = self.inner.app_dir.join(CAPTCHA_FILE_NAME);
 
@@ -1152,10 +1181,35 @@ async fn handle_process_exit(
 ) {
     // After exit, decide whether to retry, surface a blocked-awaiting message, or
     // simply transition to stopped.
-    let action = {
+    let (action, teardown) = {
         let mut state = inner.state.lock().expect("state mutex poisoned");
-        decide_exit_action(&mut state, generation)
+        let action = decide_exit_action(&mut state, generation);
+        // The two terminal branches end the session without going through `stop()`,
+        // so the per-process proxy has to be taken out here: `stop()` is not the only
+        // way out. Leaving it installed would keep WinDivert/eBPF hijacking the
+        // configured processes and forward them to a SOCKS5 listener that no longer
+        // exists — the applications lose their network while the UI says "stopped".
+        // A retry, in contrast, deliberately keeps the proxy: the SOCKS address does
+        // not change across a reconnect.
+        let teardown = if exit_action_ends_session(&action) {
+            state.process_proxy_error = None;
+            Some((
+                state.process_proxy.take(),
+                state.process_proxy_handle.take(),
+            ))
+        } else {
+            None
+        };
+        (action, teardown)
     };
+
+    if let Some((proxy, handle)) = teardown {
+        stop_process_proxy(proxy, handle);
+        // The UI only learns the verdict changed through an event; the field was
+        // cleared above, this tells the page so a stale banner does not survive a
+        // session that ended by itself.
+        inner.emit_event(ProxyEvent::ProcessProxy { error: None });
+    }
 
     match action {
         ExitAction::Ignore => {
@@ -1203,6 +1257,17 @@ enum ExitAction {
     EmitStopped,
     AwaitingBlocked(String),
     ScheduleRetry,
+}
+
+/// Does this action end the session (as opposed to retrying or being stale)?
+///
+/// The session-ending branches do not go through [`ProxyManager::stop`], so they
+/// are the only places besides it that have to tear the per-process proxy down.
+fn exit_action_ends_session(action: &ExitAction) -> bool {
+    matches!(
+        action,
+        ExitAction::EmitStopped | ExitAction::AwaitingBlocked(_)
+    )
 }
 
 /// Decide what to do after the supervised child exited, mutating `state`.
@@ -1492,12 +1557,12 @@ fn start_process_proxy(inner: Arc<Inner>, options: LaunchOptions) {
 
         match result {
             Ok(proxy) => {
-                inner_for_task.emit_log(format!(
+                let message = format!(
                     "[perproc] started: {} via {} (relay port {})",
                     proxy.describe(),
                     proxy.kind(),
                     proxy.port()
-                ));
+                );
                 // The child may have been restarted while we were starting up (the
                 // whole attach runs on a blocking thread), so re-sync instead of
                 // trusting the pid captured before the spawn.
@@ -1507,16 +1572,21 @@ fn start_process_proxy(inner: Arc<Inner>, options: LaunchOptions) {
                 let cleared = state.process_proxy_error.take().is_some();
                 state.process_proxy_handle = None;
                 drop(state);
+                // Emitted after the lock is released: `emit_log` reaches the UI bridge
+                // and calling it under the state lock risks a deadlock with a handler
+                // that inspects the status.
+                inner_for_task.emit_log(message);
                 if cleared {
                     inner_for_task.emit_event(ProxyEvent::ProcessProxy { error: None });
                 }
             }
             Err(err) => {
-                inner_for_task.emit_log(format!("[perproc] failed to start: {err}"));
+                let message = format!("[perproc] failed to start: {err}");
                 let error = err.to_string();
                 state.process_proxy_error = Some(error.clone());
                 state.process_proxy_handle = None;
                 drop(state);
+                inner_for_task.emit_log(message);
                 inner_for_task.emit_event(ProxyEvent::ProcessProxy { error: Some(error) });
             }
         }
@@ -1820,6 +1890,33 @@ mod tests {
             ExitAction::AwaitingBlocked(_)
         ));
         assert!(state.eip_opened);
+    }
+
+    #[test]
+    fn exit_action_ends_session_picks_the_terminal_branches() {
+        // The branch that decides whether the per-process proxy has to be torn
+        // down: a retry keeps it (the SOCKS address survives a reconnect), the two
+        // session-ending branches must not.
+        assert!(exit_action_ends_session(&ExitAction::EmitStopped));
+        assert!(exit_action_ends_session(&ExitAction::AwaitingBlocked(
+            "sms".into()
+        )));
+        assert!(!exit_action_ends_session(&ExitAction::ScheduleRetry));
+        assert!(!exit_action_ends_session(&ExitAction::Ignore));
+    }
+
+    #[test]
+    fn needs_cleanup_sees_a_session_that_ended_on_its_own() {
+        // `is_running()` is false here, yet the child and the interceptor are still
+        // there — shutdown must not skip `stop()` in that state.
+        let mut state = State::new();
+        assert!(!state.session_active);
+        let manager_rt = tokio::runtime::Runtime::new().unwrap();
+        let manager = ProxyManager::new(PathBuf::from("/tmp"), manager_rt.handle().clone());
+        assert!(!manager.needs_cleanup());
+        state.child_pid = Some(4242);
+        *manager.inner.state.lock().unwrap() = state;
+        assert!(manager.needs_cleanup());
     }
 
     #[test]

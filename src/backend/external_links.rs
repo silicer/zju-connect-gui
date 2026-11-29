@@ -159,7 +159,8 @@ fn spawn_and_reap(mut command: Command) -> Result<(), OpenEipError> {
     Ok(())
 }
 
-/// Drop privileges for the browser when the GUI itself is running elevated.
+/// Drop a child's privileges back to the user who invoked this (usually elevated)
+/// application, and give it the session environment it needs.
 ///
 /// Unix half of the explanation lives on [`spawn_program`]; Windows cannot drop
 /// privileges through `Command`, so it gets its own path there.
@@ -167,8 +168,13 @@ fn spawn_and_reap(mut command: Command) -> Result<(), OpenEipError> {
 /// Returns `Err` when this process *is* root but no ordinary account can be
 /// identified — the caller decides whether that refuses the launch (a
 /// user-configured browser) or falls back to an elevated one (the OS handler).
+///
+/// Shared with [`crate::backend::browser_detect`]'s file picker: the same
+/// reasoning applies there — a `zenity`/`kdialog`/`yad` dialog started as root
+/// cannot reach the compositor or the session bus on Wayland, and often exits
+/// non-zero without ever showing a window.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn deescalate(command: &mut Command) -> Result<(), String> {
+pub(crate) fn deescalate(command: &mut Command) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
 
     // Not root: nothing to drop. Checking first matters because a non-root process
@@ -207,10 +213,13 @@ fn deescalate(command: &mut Command) -> Result<(), String> {
         command.env("XDG_RUNTIME_DIR", &runtime_dir);
         // Under `sudo`/`pkexec` the session bus is usually unset, and `xdg-open` plus
         // every desktop browser need it to reach the running instance.
-        if command
-            .get_envs()
-            .all(|(key, _)| key != "DBUS_SESSION_BUS_ADDRESS")
-        {
+        //
+        // The check has to look at the *inherited* environment: `Command::get_envs`
+        // only reports the overrides set on this `Command` (here `HOME` and
+        // `XDG_RUNTIME_DIR`), so asking it made the condition always true and would
+        // silently replace a bus address the user passed in — an abstract socket or a
+        // non-default path is perfectly valid.
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none_or(|value| value.is_empty()) {
             let bus = format!("{runtime_dir}/bus");
             if std::path::Path::new(&bus).exists() {
                 command.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={bus}"));
@@ -222,7 +231,7 @@ fn deescalate(command: &mut Command) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn deescalate(_command: &mut Command) -> Result<(), String> {
+pub(crate) fn deescalate(_command: &mut Command) -> Result<(), String> {
     // This app never runs elevated on macOS (no TUN mode, no per-process proxy), and
     // `open` already hands the URL to the user's own session.
     Ok(())
@@ -244,6 +253,11 @@ fn deescalate(_command: &mut Command) -> Result<(), String> {
 /// folder.
 #[cfg(target_os = "windows")]
 fn default_open_argv() -> (String, Vec<String>) {
+    default_open_argv_for(EIP_URL)
+}
+
+#[cfg(target_os = "windows")]
+fn default_open_argv_for(url: &str) -> (String, Vec<String>) {
     let program = crate::backend::proxy::windivert::system_directory()
         .map(|dir| dir.join("rundll32.exe"))
         .map(|path| path.to_string_lossy().into_owned())
@@ -255,21 +269,43 @@ fn default_open_argv() -> (String, Vec<String>) {
         });
     (
         program,
-        vec![
-            "url.dll,FileProtocolHandler".to_string(),
-            EIP_URL.to_string(),
-        ],
+        vec!["url.dll,FileProtocolHandler".to_string(), url.to_string()],
     )
 }
 
 #[cfg(target_os = "macos")]
 fn default_open_argv() -> (String, Vec<String>) {
-    ("open".to_string(), vec![EIP_URL.to_string()])
+    default_open_argv_for(EIP_URL)
+}
+
+#[cfg(target_os = "macos")]
+fn default_open_argv_for(url: &str) -> (String, Vec<String>) {
+    ("open".to_string(), vec![url.to_string()])
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn default_open_argv() -> (String, Vec<String>) {
-    ("xdg-open".to_string(), vec![EIP_URL.to_string()])
+    default_open_argv_for(EIP_URL)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn default_open_argv_for(url: &str) -> (String, Vec<String>) {
+    ("xdg-open".to_string(), vec![url.to_string()])
+}
+
+/// Hand `url` to the OS default browser.
+///
+/// The single entry point for every URL this application opens on its own behalf
+/// (the EIP portal and the local Web UI). Going through [`spawn_program`] matters
+/// as much for the UI link as for the portal: this process usually runs elevated
+/// (TUN mode and the per-process proxy both require it), and a browser started as
+/// root refuses to run on Unix and gets a High-integrity token on Windows.
+/// [`spawn_and_reap`] keeps the short-lived launcher from becoming a zombie.
+pub fn open_url_in_default_browser(url: &str) -> Result<(), OpenEipError> {
+    let (program, argv) = default_open_argv_for(url);
+    // Not user-controlled, so an elevated fallback is acceptable: better than a
+    // dead button on a machine where the shell token cannot be duplicated.
+    spawn_program(&program, &argv, false)
 }
 
 #[cfg(test)]
