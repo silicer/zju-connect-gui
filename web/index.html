@@ -419,6 +419,11 @@ document.addEventListener('alpine:init', () => {
     async init() {
       if (!TOKEN) {
         this.statusMessage = '页面缺少访问令牌，请通过托盘图标或应用自动打开的链接访问';
+        // Every request would be rejected and the SSE stream would 403 forever;
+        // return instead of starting a retry loop nothing can satisfy.
+        this._authFailed = true;
+        this._sseStopped = true;
+        return;
       } else if (history.replaceState) {
         // Strip the token from the address bar / browser history as soon as
         // it has been captured: it must not linger in history or in the URL
@@ -439,14 +444,24 @@ document.addEventListener('alpine:init', () => {
           this.eipBrowserArgsText = (this.settings.eipBrowserArgs || []).join('\n');
         }
       } catch (e) {
-        if (e.authFailed) this.statusMessage = e.message;
+        if (e.authFailed) {
+          this.statusMessage = e.message;
+          this._authFailed = true;
+          // The API is unreachable with this token, so an SSE stream would only
+          // collect 403s: stop here instead of falling through to `connectSse()`.
+          return;
+        }
       }
 
       try {
         const r = await apiFetch('/api/status');
         if (r.ok) this.applyStatus(await r.json());
       } catch (e) {
-        if (e.authFailed) this.statusMessage = e.message;
+        if (e.authFailed) {
+          this.statusMessage = e.message;
+          this._authFailed = true;
+          return;
+        }
       }
 
       this.connectSse();
@@ -459,6 +474,10 @@ document.addEventListener('alpine:init', () => {
     },
 
     connectSse() {
+      // Set once the stream has been given up on (dead token, or too many
+      // reconnect failures). Starting another EventSource would only resume the
+      // retry storm this flag exists to end.
+      if (this._sseStopped) return;
       const es = new EventSource('/api/events' + (TOKEN ? '?token=' + encodeURIComponent(TOKEN) : ''));
       es.addEventListener('log', (e) => this.queueLog(JSON.parse(e.data).line));
       es.addEventListener('state', (e) => {
@@ -470,6 +489,10 @@ document.addEventListener('alpine:init', () => {
         else if (d.awaiting) this.statusMessage = '等待输入: ' + d.awaiting;
         else if (d.state === 'stopped' && !d.running) this.statusMessage = '';
         else if (d.state === 'connected') this.statusMessage = '';
+        // A stopped session cannot be running a per-process proxy failure worth
+        // warning about; the server clears its copy and sends `process_proxy` too,
+        // this just closes the window while that event is in flight.
+        if (d.state === 'stopped' && !d.running) this.processProxyError = '';
         this.starting = false;
         this.stopping = false;
       });
@@ -500,21 +523,44 @@ document.addEventListener('alpine:init', () => {
         this.statusMessage = d.message;
         this.starting = false; this.stopping = false;
       });
+      // The per-process proxy starts after `connected` is reported, so its verdict
+      // arrives on its own event. Polling `/api/status` only on (re)connect meant a
+      // failed start stayed invisible until the page was reloaded, while traffic the
+      // user believed was proxied went out directly.
+      es.addEventListener('process_proxy', (e) => {
+        const d = JSON.parse(e.data);
+        this.processProxyError = d.error || '';
+      });
       es.onopen = () => { this.sseErrors = 0; this.refreshStatus(); };
       es.onerror = () => {
         // A 403 from a stale token makes EventSource retry forever, and the retry
         // storm used to overwrite whatever the page was saying with "connection
-        // lost". Probe the API once: if that is rejected too, the token is dead and
+        // lost".
+        if (this._authFailed) return;
+        if (!TOKEN) {
+          // `apiFetch` cleared the token because the API rejected it; there is
+          // nothing to reconnect with, and the probe below could never succeed.
+          this._authFailed = true;
+          this._sseStopped = true;
+          try { es.close(); } catch (_) {}
+          this.statusMessage = '访问令牌已失效，请通过托盘图标或应用自动打开的链接重新访问';
+          this.starting = false; this.stopping = false;
+          return;
+        }
+        // Probe the API once: if that is rejected too, the token is dead and
         // there is nothing to wait for — close the stream and say so.
-        if (TOKEN && !this._sseAuthChecked) {
+        if (!this._sseAuthChecked) {
           this._sseAuthChecked = true;
           this.probeAuth(es);
           return;
         }
         this.sseErrors = (this.sseErrors || 0) + 1;
-        if (this.sseErrors >= 5 && !this._authFailed) {
+        if (this.sseErrors >= 5) {
           this.statusMessage = '与后台连接已断开，请刷新页面';
           this.starting = false; this.stopping = false;
+          // Stop the retry storm instead of hammering the server forever.
+          this._sseStopped = true;
+          try { es.close(); } catch (_) {}
         }
       };
     },
@@ -665,6 +711,10 @@ document.addEventListener('alpine:init', () => {
       if (this.starting) return;
       this.starting = true;
       this.statusMessage = '正在启动...';
+      // A new session has no verdict yet; the server clears it too and announces the
+      // change, but clearing here avoids flashing the previous session's warning
+      // between the click and the first event.
+      this.processProxyError = '';
       await this.persistSettings();
       try {
         const r = await apiFetch('/api/start', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ options: this.settings }) });

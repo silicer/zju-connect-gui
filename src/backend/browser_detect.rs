@@ -324,9 +324,11 @@ mod win {
             // A `Vec<u16>` rather than a byte buffer: `RegQueryValueExW` writes
             // UTF-16 code units, and a `Vec<u8>` is only 1-byte aligned, so casting
             // its pointer to `*const u16` would be undefined behaviour even though it
-            // happens to work on x86. `size` is a byte count.
-            let mut buf = vec![0u16; size as usize / 2];
-            let mut got = size;
+            // happens to work on x86. `size` is a byte count, so round *up*: a
+            // malformed odd-length value would otherwise tell the API there is one byte
+            // more room than the buffer has.
+            let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+            let mut got = (buf.len() * 2) as u32;
             if RegQueryValueExW(
                 key,
                 value_name,

@@ -52,6 +52,15 @@ pub enum ProxyEvent {
         base64: String,
         updated_at_ms: i64,
     },
+    /// The per-process proxy's verdict changed.
+    ///
+    /// Its start runs *after* `Connected` is emitted, so a failure cannot ride along
+    /// with the state transition: without an event of its own the UI would keep
+    /// showing a healthy session (and the user's traffic would keep going out
+    /// unproxied) until someone reloaded the page. `None` clears a previous warning.
+    ProcessProxy {
+        error: Option<String>,
+    },
     Error(String),
 }
 
@@ -293,6 +302,23 @@ impl State {
     }
 }
 
+/// Record the per-process proxy verdict and tell the UI about it.
+///
+/// The state field alone is not enough: the proxy starts *after* `Connected` is
+/// emitted and the frontend only re-reads `/api/status` when the SSE stream
+/// reconnects, so a failure would stay invisible (green session, traffic going
+/// out directly) until the user reloaded the page.
+fn note_process_proxy_error(inner: &Arc<Inner>, error: Option<String>) {
+    {
+        let mut state = inner.state.lock().expect("state mutex poisoned");
+        match &error {
+            Some(reason) => state.record_process_proxy_error(reason.clone()),
+            None => state.process_proxy_error = None,
+        }
+    }
+    inner.emit_event(ProxyEvent::ProcessProxy { error });
+}
+
 struct Inner {
     app_dir: PathBuf,
     ui: Mutex<Option<Arc<dyn UiBridge>>>,
@@ -463,6 +489,10 @@ impl ProxyManager {
         };
 
         let _ = std::fs::remove_file(&captcha_path);
+        // Clears a banner left over from the previous session; the value was reset
+        // under the lock above, so this only has to tell the UI.
+        self.inner
+            .emit_event(ProxyEvent::ProcessProxy { error: None });
 
         match self.spawn_child(options.clone(), captcha_path.clone(), generation) {
             Ok(()) => Ok(()),
@@ -594,6 +624,10 @@ impl ProxyManager {
             state.ready_wait_gen = 0;
             state.awaiting = None;
             state.cancel_captcha_poll();
+            // A stopped session has no per-process verdict: leaving the last
+            // session's failure in place would keep `/api/status` reporting it, and
+            // the UI would warn about a proxy that is not even supposed to run.
+            state.process_proxy_error = None;
             (
                 state.stop_tx.take(),
                 state.retry_handle.take(),
@@ -608,6 +642,10 @@ impl ProxyManager {
         // Stop the per-process proxy first (before zju-connect) so kernel-level
         // interception is lifted while the SOCKS proxy is still alive.
         stop_process_proxy(proxy, proxy_handle);
+        // The UI only learns the verdict changed through an event; a plain field
+        // reset would leave a stale banner up until the page was reloaded.
+        self.inner
+            .emit_event(ProxyEvent::ProcessProxy { error: None });
 
         if let Some(handle) = retry_handle {
             handle.abort();
@@ -1359,11 +1397,7 @@ fn start_process_proxy(inner: Arc<Inner>, options: LaunchOptions) {
             options.socks_bind
         );
         inner.emit_log(format!("[perproc] cannot start: {reason}"));
-        inner
-            .state
-            .lock()
-            .expect("state mutex poisoned")
-            .record_process_proxy_error(reason);
+        note_process_proxy_error(&inner, Some(reason));
         return;
     };
 
@@ -1442,7 +1476,7 @@ fn start_process_proxy(inner: Arc<Inner>, options: LaunchOptions) {
         // A reconnect may have happened meanwhile (new client pid, same session), and
         // a second start may have been spawned for it. Never overwrite a proxy that is
         // already installed: ours would be dropped without its interceptor being
-        // stopped first, and two of them would fight over the same BOOT firewall rule
+        // stopped first, and two of them would fight over the same relay firewall rule
         // and relay port.
         if proxy_already_installed(&state) {
             drop(state);
@@ -1470,14 +1504,22 @@ fn start_process_proxy(inner: Arc<Inner>, options: LaunchOptions) {
                 proxy.set_vpn_pid(state.child_pid);
                 state.process_proxy = Some(proxy);
                 // A later success clears the warning a previous attempt left behind.
-                state.process_proxy_error = None;
+                let cleared = state.process_proxy_error.take().is_some();
+                state.process_proxy_handle = None;
+                drop(state);
+                if cleared {
+                    inner_for_task.emit_event(ProxyEvent::ProcessProxy { error: None });
+                }
             }
             Err(err) => {
                 inner_for_task.emit_log(format!("[perproc] failed to start: {err}"));
-                state.record_process_proxy_error(err.to_string());
+                let error = err.to_string();
+                state.process_proxy_error = Some(error.clone());
+                state.process_proxy_handle = None;
+                drop(state);
+                inner_for_task.emit_event(ProxyEvent::ProcessProxy { error: Some(error) });
             }
         }
-        state.process_proxy_handle = None;
     });
     state.process_proxy_handle = Some(handle);
 }

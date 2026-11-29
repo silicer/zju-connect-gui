@@ -9,7 +9,8 @@ use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, TokenElevation, TOKEN_ASSIGN_PRIMARY, TOKEN_ELEVATION, TOKEN_QUERY,
+    GetTokenInformation, TokenElevation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 use windows::Win32::System::Console::{
     AllocConsole, GenerateConsoleCtrlEvent, GetConsoleWindow, CTRL_BREAK_EVENT,
@@ -246,9 +247,18 @@ pub fn spawn_unelevated(program: &str, argv: &[String]) -> Result<(), String> {
         opened.map_err(|err| format!("cannot open the desktop shell token: {err}"))?;
 
         let mut primary = HANDLE::default();
+        // `TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID` are not optional here even
+        // though the MSDN signature does not mention them: the Secondary Logon service
+        // sets the new process's default DACL and session id on the *duplicated*
+        // token, so a token without those rights makes `CreateProcessWithTokenW` fail
+        // with `ERROR_ACCESS_DENIED (5)` every single time.
         let duplicated = DuplicateTokenEx(
             shell_token,
-            TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY,
+            TOKEN_QUERY
+                | TOKEN_DUPLICATE
+                | TOKEN_ASSIGN_PRIMARY
+                | TOKEN_ADJUST_DEFAULT
+                | TOKEN_ADJUST_SESSIONID,
             None,
             SecurityImpersonation,
             TokenPrimary,

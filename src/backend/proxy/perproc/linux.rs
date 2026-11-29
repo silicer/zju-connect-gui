@@ -191,8 +191,13 @@ pub(crate) struct ActingAccount {
 /// `system.slice/polkit.service`, where the desktop user's programs are invisible.
 /// Every one of these tools exports the caller under a different name, and `doas`
 /// exports a user *name* rather than a uid, so that one needs a lookup.
+///
+/// Deliberately does **not** go through `acting_account()`: that needs `/etc/passwd`,
+/// and a domain account (LDAP/SSSD) or a `systemd-homed` user has no entry there. The
+/// uid alone is enough to pick `user-<uid>.slice`, so the fast path must not depend on
+/// a lookup that can fail.
 fn acting_uid() -> Option<u32> {
-    acting_account().map(|account| account.uid)
+    invoking_uid()
 }
 
 /// uid/gid/home of the invoking account, resolved through `/etc/passwd`.

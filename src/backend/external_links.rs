@@ -51,7 +51,7 @@ pub fn open_eip(options: &LaunchOptions) -> Result<(), OpenEipError> {
         let (default_program, argv) = default_open_argv();
         // Not user-controlled, so an elevated fallback is acceptable: better than a
         // dead button on a machine where the shell token cannot be duplicated.
-        return spawn_program(default_program, &argv, false);
+        return spawn_program(&default_program, &argv, false);
     }
     // Reject a path that is not a regular file before anything is executed.
     if !std::path::Path::new(program).is_file() {
@@ -118,10 +118,22 @@ fn spawn_program(program: &str, argv: &[String], strict: bool) -> Result<(), Ope
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = strict;
         let mut command = Command::new(program);
         command.args(argv);
-        deescalate(&mut command);
+        if let Err(err) = deescalate(&mut command) {
+            // Only a user-configured program is refused: the built-in default handler
+            // is not user-controlled, so a dead button would be worse than an elevated
+            // `xdg-open`.
+            if strict {
+                return Err(OpenEipError::UnelevatedFailed(program.to_string(), err));
+            }
+            log::warn!("could not drop privileges for the browser ({err}); opening it elevated");
+            // `deescalate` may have set some of uid/gid before failing; start over from
+            // a clean command so a partial transition is never attempted.
+            let mut elevated = Command::new(program);
+            elevated.args(argv);
+            return spawn_and_reap(elevated);
+        }
         spawn_and_reap(command)
     }
 }
@@ -151,34 +163,69 @@ fn spawn_and_reap(mut command: Command) -> Result<(), OpenEipError> {
 ///
 /// Unix half of the explanation lives on [`spawn_program`]; Windows cannot drop
 /// privileges through `Command`, so it gets its own path there.
+///
+/// Returns `Err` when this process *is* root but no ordinary account can be
+/// identified — the caller decides whether that refuses the launch (a
+/// user-configured browser) or falls back to an elevated one (the OS handler).
 #[cfg(all(unix, not(target_os = "macos")))]
-fn deescalate(command: &mut Command) {
+fn deescalate(command: &mut Command) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
+
+    // Not root: nothing to drop. Checking first matters because a non-root process
+    // with a stale `SUDO_UID` in its environment would otherwise schedule a `setuid`
+    // it has no permission for, and the spawn would fail with `EPERM`.
+    if !crate::backend::platform::is_process_elevated() {
+        return Ok(());
+    }
 
     // Root's own environment has no user session to hand to the browser: no
     // `XDG_RUNTIME_DIR`, and `DISPLAY`/`WAYLAND_DISPLAY` belong to the invoked user.
     let Some(account) = super::proxy::perproc::linux::acting_account() else {
-        return;
+        return Err(
+            "the invoking user could not be identified (no PKEXEC_UID/SUDO_UID/DOAS_USER)"
+                .to_string(),
+        );
     };
     if account.uid == 0 {
-        return;
+        // Explicitly asked to act as root — honour it rather than guessing.
+        return Ok(());
     }
+
     command.uid(account.uid);
     command.gid(account.gid);
+    // Supplementary groups are handled by `std`: when `uid()` is set and no explicit
+    // group list was given, the child calls `setgroups(0, NULL)` before `setuid`, which
+    // drops root's inherited groups. Doing it by hand would need the unstable
+    // `CommandExt::groups` (`setgroups` feature), and getting it wrong there is worse
+    // than relying on std's well-tested path.
+
     if let Some(home) = account.home {
         command.env("HOME", &home);
-        let runtime_dir = format!("/run/user/{}", account.uid);
-        if std::path::Path::new(&runtime_dir).is_dir() {
-            command.env("XDG_RUNTIME_DIR", runtime_dir);
+    }
+    let runtime_dir = format!("/run/user/{}", account.uid);
+    if std::path::Path::new(&runtime_dir).is_dir() {
+        command.env("XDG_RUNTIME_DIR", &runtime_dir);
+        // Under `sudo`/`pkexec` the session bus is usually unset, and `xdg-open` plus
+        // every desktop browser need it to reach the running instance.
+        if command
+            .get_envs()
+            .all(|(key, _)| key != "DBUS_SESSION_BUS_ADDRESS")
+        {
+            let bus = format!("{runtime_dir}/bus");
+            if std::path::Path::new(&bus).exists() {
+                command.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={bus}"));
+            }
         }
     }
     log::debug!("opening the EIP portal as uid {}", account.uid);
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
-fn deescalate(_command: &mut Command) {
+fn deescalate(_command: &mut Command) -> Result<(), String> {
     // This app never runs elevated on macOS (no TUN mode, no per-process proxy), and
     // `open` already hands the URL to the user's own session.
+    Ok(())
 }
 
 /// The OS default URL handler, as (program, argv).
@@ -186,10 +233,28 @@ fn deescalate(_command: &mut Command) {
 /// Returned as a pair rather than a `Command` because the Windows de-elevation path
 /// re-launches through `CreateProcessWithTokenW`, which takes a program and an
 /// explicit command line instead of a `Command`.
+///
+/// The Windows program is an **absolute** path for two reasons that both bite in
+/// practice: `CreateProcessWithTokenW` gets it as `lpApplicationName`, and a non-empty
+/// `lpApplicationName` is neither searched on `PATH` nor given a `.exe` suffix — a bare
+/// `"rundll32"` fails with `ERROR_FILE_NOT_FOUND` and (since the default handler is
+/// deliberately non-strict) silently relaunches it elevated through `Command`. The
+/// absolute path also removes the current-directory hijack: `Command::new` resolves a
+/// bare name against the CWD first, and this process runs elevated from a user-writable
+/// folder.
 #[cfg(target_os = "windows")]
-fn default_open_argv() -> (&'static str, Vec<String>) {
+fn default_open_argv() -> (String, Vec<String>) {
+    let program = crate::backend::proxy::windivert::system_directory()
+        .map(|dir| dir.join("rundll32.exe"))
+        .map(|path| path.to_string_lossy().into_owned())
+        // The system directory is always available in practice; falling back keeps the
+        // button alive rather than failing the whole open.
+        .unwrap_or_else(|err| {
+            log::warn!("cannot locate the Windows system directory ({err}); using rundll32");
+            "rundll32".to_string()
+        });
     (
-        "rundll32",
+        program,
         vec![
             "url.dll,FileProtocolHandler".to_string(),
             EIP_URL.to_string(),
@@ -198,13 +263,13 @@ fn default_open_argv() -> (&'static str, Vec<String>) {
 }
 
 #[cfg(target_os = "macos")]
-fn default_open_argv() -> (&'static str, Vec<String>) {
-    ("open", vec![EIP_URL.to_string()])
+fn default_open_argv() -> (String, Vec<String>) {
+    ("open".to_string(), vec![EIP_URL.to_string()])
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn default_open_argv() -> (&'static str, Vec<String>) {
-    ("xdg-open", vec![EIP_URL.to_string()])
+fn default_open_argv() -> (String, Vec<String>) {
+    ("xdg-open".to_string(), vec![EIP_URL.to_string()])
 }
 
 #[cfg(test)]

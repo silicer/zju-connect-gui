@@ -1203,12 +1203,20 @@ impl udp::UdpSink for WindowsUdpSink {
         addr.set_checksums_valid(false, packet::PROTO_UDP);
         // Without the interface the send is refused outright; the value comes from
         // the datagram this client sent, which is the only place it is known.
+        //
+        // The timestamp is refreshed here, not only on the receive side: a flow that
+        // keeps receiving after its last send would otherwise have its interface entry
+        // swept while `UdpPump` still considers the flow alive, and every later reply
+        // would be dropped for a missing interface.
         let interface = self
             .interfaces
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&client)
-            .map(|(interface, _)| *interface);
+            .get_mut(&client)
+            .map(|(interface, at)| {
+                *at = Instant::now();
+                *interface
+            });
         let Some(interface) = interface else {
             // Sending with a zeroed interface is guaranteed to fail; report it as
             // the loss it is instead of pretending to have replied.

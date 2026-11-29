@@ -19,7 +19,8 @@ const PENDING_CAPACITY: usize = 256;
 /// Wrapper for a ProxyEvent that can be sent through a broadcast channel.
 #[derive(Debug, Clone)]
 pub struct SseEvent {
-    /// SSE event type: "log", "state", "need_input", "need_captcha", "proxy_error"
+    /// SSE event type: "log", "state", "need_input", "need_captcha", "process_proxy",
+    /// "proxy_error"
     pub event_type: &'static str,
     /// JSON payload
     pub data: String,
@@ -69,6 +70,10 @@ impl SseEvent {
                     "updated_at_ms": updated_at_ms,
                 })
                 .to_string(),
+            },
+            ProxyEvent::ProcessProxy { error } => Self {
+                event_type: "process_proxy",
+                data: serde_json::json!({ "error": error }).to_string(),
             },
             ProxyEvent::Error(msg) => Self {
                 // Not plain `error`: browsers fire a native `error` event on the
@@ -183,5 +188,26 @@ mod tests {
 
         let event = second.recv().await.expect("fresh event");
         assert_eq!(event.event_type, "log");
+    }
+
+    #[test]
+    fn process_proxy_verdicts_have_their_own_event_type() {
+        // The per-process proxy starts after `connected` is already reported, so a
+        // failure cannot ride along with the state event; it must have a type of its
+        // own and must not reuse `error` (browsers fire that on the EventSource
+        // itself when the stream drops).
+        let failed = SseEvent::from_proxy_event(&ProxyEvent::ProcessProxy {
+            error: Some("WinDivert64.sys is missing".into()),
+        });
+        assert_eq!(failed.event_type, "process_proxy");
+        let payload: serde_json::Value = serde_json::from_str(&failed.data).unwrap();
+        assert_eq!(payload["error"], "WinDivert64.sys is missing");
+
+        // `None` has to clear the banner, so it must be a real event too, not a
+        // skipped one.
+        let cleared = SseEvent::from_proxy_event(&ProxyEvent::ProcessProxy { error: None });
+        assert_eq!(cleared.event_type, "process_proxy");
+        let payload: serde_json::Value = serde_json::from_str(&cleared.data).unwrap();
+        assert!(payload["error"].is_null());
     }
 }
