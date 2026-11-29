@@ -52,6 +52,7 @@ use crate::backend::launch_options::LaunchOptions;
 pub mod packet;
 pub mod relay;
 pub mod socks5;
+pub mod udp;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -540,6 +541,10 @@ mod platform {
         vpn_pid: Option<u32>,
         _relay_has_v6: bool,
     ) -> Result<Box<dyn Interceptor>, StartError> {
+        // The UDP pump's flow tasks must run somewhere; this is the GUI's own
+        // runtime, captured here because the interceptor is constructed inside
+        // `spawn_blocking`, where `Handle::current()` would panic.
+        let udp_runtime = tokio::runtime::Handle::try_current().ok();
         windows::WindowsInterceptor::start(
             relay_port,
             socks_bind,
@@ -548,6 +553,7 @@ mod platform {
             observer,
             resolver.table().clone(),
             vpn_pid,
+            udp_runtime,
         )
         .map(|interceptor| Box::new(interceptor) as Box<dyn Interceptor>)
     }

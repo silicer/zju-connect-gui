@@ -44,9 +44,12 @@ use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_INSUFFICIENT_BUFFER, HANDLE, HMODULE, NO_ERROR,
 };
 use windows::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_DELETE_TCB,
-    MIB_TCP_STATE_LISTEN, MIB_TCP_STATE_SYN_SENT, MIB_TCP_STATE_TIME_WAIT, TCP_TABLE_OWNER_PID_ALL,
+    GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+    MIB_TCP_STATE_DELETE_TCB, MIB_TCP_STATE_LISTEN, MIB_TCP_STATE_SYN_SENT,
+    MIB_TCP_STATE_TIME_WAIT, MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+    UDP_TABLE_OWNER_PID,
 };
+use windows::Win32::Networking::WinSock::AF_INET;
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH,
 };
@@ -56,6 +59,8 @@ use windows::Win32::System::Threading::{
 };
 
 use super::packet::{self, PacketInfo};
+use super::socks5::Proxy;
+use super::udp::{self, UdpFlowKey, UdpFlowRequest, UdpPump};
 use super::{Interceptor, ProcessPolicy, StartError, Sweepable};
 use crate::backend::proxy::perproc::relay::{
     InsertOutcome, NatEntry, NatKey, NatTable, RelayObserver, Route, Target,
@@ -69,7 +74,7 @@ use crate::backend::proxy::perproc::relay::{
 /// would be captured, fail to resolve an owner and then be forwarded unchanged
 /// after burning every deferred retry. Until there is an `AF_INET6` lookup and a
 /// dual-stack relay, IPv6 TCP simply keeps its unproxied behaviour.
-const FILTER: &str = "outbound and !loopback and ip and tcp";
+const FILTER: &str = "outbound and !loopback and ip and (tcp or udp)";
 const WINDIVERT_LAYER_NETWORK: u32 = 0;
 const WINDIVERT_PRIORITY: i16 = 0;
 const WINDIVERT_FLAG_NONE: u64 = 0;
@@ -142,6 +147,7 @@ const BIT_IMPOSTOR: u32 = 19;
 const BIT_IPV6: u32 = 20;
 const BIT_IP_CHECKSUM: u32 = 21;
 const BIT_TCP_CHECKSUM: u32 = 22;
+const BIT_UDP_CHECKSUM: u32 = 23;
 
 impl Address {
     fn flag(&self, bit: u32) -> bool {
@@ -175,15 +181,20 @@ impl Address {
     /// Mark the packet's checksums as already valid.
     ///
     /// Captured outbound packets normally carry the "checksum not computed" state
-    /// because the NIC does the work in hardware, so WinDivert reports bit 21/22
+    /// because the NIC does the work in hardware, so WinDivert reports bits 21-23
     /// clear. We recompute them in `packet::update_checksums`, and telling the
     /// driver they are valid keeps it from recomputing (or from rejecting) them on
     /// reinjection.
-    pub fn set_checksums_valid(&mut self, is_ipv6: bool) {
+    ///
+    /// The transport bit is picked from the protocol: TCP and UDP have separate
+    /// flags, and setting the wrong one leaves the driver thinking the checksum we
+    /// just wrote is still missing.
+    pub fn set_checksums_valid(&mut self, is_ipv6: bool, protocol: u8) {
         if !is_ipv6 {
             self.set_flag(BIT_IP_CHECKSUM, true);
         }
-        self.set_flag(BIT_TCP_CHECKSUM, true);
+        self.set_flag(BIT_TCP_CHECKSUM, protocol == packet::PROTO_TCP);
+        self.set_flag(BIT_UDP_CHECKSUM, protocol == packet::PROTO_UDP);
     }
 }
 
@@ -477,6 +488,19 @@ impl ProcessResolver {
         Some(pid)
     }
 
+    /// Resolve the owner of a UDP socket by its local port.
+    ///
+    /// UDP has no four-tuple to key on: an unconnected socket has one local port
+    /// and many destinations, and the kernel's UDP table only records
+    /// `(local_addr, local_port, pid)`. There is therefore no 4-tuple cache — the
+    /// table is re-queried because a reused port really does change owner between
+    /// datagrams (a DNS query from a stub resolver that opens/closes a socket per
+    /// lookup is exactly that case).
+    fn resolve_udp(&self, local_port: u16, remote: IpAddr) -> Option<u32> {
+        let _ = remote;
+        query_udp_table(local_port)
+    }
+
     /// Drop a cached owner, because the connection that owned the source port is
     /// gone and the port can be reused by a different process.
     fn forget(&self, local: IpAddr, local_port: u16, remote: IpAddr, remote_port: u16) {
@@ -488,6 +512,73 @@ impl ProcessResolver {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.retain(|_, entry| entry.at.elapsed() < PID_CACHE_TTL);
     }
+}
+
+/// One `GetExtendedUdpTable` scan looking for the socket that owns a local port.
+///
+/// Matching only on the port is enough for UDP: the row carries no remote endpoint
+/// (an unconnected socket has none), and `dwOwningPid` is always populated. A port
+/// with several rows (one per local address) is resolved to the first non-zero pid
+/// — a single process cannot hold the same port twice without `SO_REUSEADDR`, and
+/// if two processes do, either answer is a coin flip the kernel already made.
+fn query_udp_table(local_port: u16) -> Option<u32> {
+    const RETRIES: usize = 3;
+    const SLACK: u32 = 16 * 1024;
+
+    let mut size = 0u32;
+    // Size probe: the expected failure is ERROR_INSUFFICIENT_BUFFER.
+    unsafe {
+        GetExtendedUdpTable(
+            None,
+            &mut size,
+            false,
+            AF_INET.0 as u32,
+            UDP_TABLE_OWNER_PID,
+            0,
+        );
+    }
+    if size == 0 {
+        return None;
+    }
+    for _ in 0..RETRIES {
+        let allocation = size.saturating_add(SLACK);
+        let mut words = vec![0u32; allocation.div_ceil(4) as usize];
+        let mut written = allocation;
+        let result = unsafe {
+            GetExtendedUdpTable(
+                Some(words.as_mut_ptr().cast()),
+                &mut written,
+                false,
+                AF_INET.0 as u32,
+                UDP_TABLE_OWNER_PID,
+                0,
+            )
+        };
+        if result == ERROR_INSUFFICIENT_BUFFER.0 {
+            // The table grew between the probe and the fill.
+            size = size.max(written);
+            continue;
+        }
+        if result != NO_ERROR.0 {
+            return None;
+        }
+        // The buffer is `u32`-aligned by construction, so the cast is sound.
+        let table = unsafe { &*(words.as_ptr() as *const MIB_UDPTABLE_OWNER_PID) };
+        let available = (words.len() * 4 - std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table))
+            / std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
+        let entries = (table.dwNumEntries as usize).min(available);
+        let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), entries) };
+        for row in rows {
+            if (row.dwLocalPort & 0xFFFF) as u16 != local_port.to_be() {
+                continue;
+            }
+            if row.dwOwningPid != 0 {
+                return Some(row.dwOwningPid);
+            }
+        }
+        return None;
+    }
+    None
 }
 
 /// One `GetExtendedTcpTable` scan looking for the row that owns a connection.
@@ -692,6 +783,16 @@ struct Inner {
     /// tracked (a retransmission racing the deferred thread). Reflected anyway,
     /// but worth counting: a large number means attribution is stalling.
     duplicate_syn: AtomicU64,
+    /// Relays UDP flows through the same SOCKS5 listener.
+    ///
+    /// `None` when the pump could not be created (no runtime handle), in which
+    /// case UDP datagrams are forwarded untouched instead of disappearing.
+    udp: Option<Arc<UdpPump>>,
+    /// UDP datagrams handed to the pump, and replies injected back. Diagnostics
+    /// only; the pump keeps the per-flow counters.
+    udp_sent: AtomicU64,
+    /// Shared with `WindowsUdpSink`, which bumps it from the pump's tasks.
+    udp_replied: Arc<AtomicU64>,
 }
 
 pub struct WindowsInterceptor {
@@ -701,6 +802,7 @@ pub struct WindowsInterceptor {
 }
 
 impl WindowsInterceptor {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn start(
         relay_port: u16,
         socks_bind: SocketAddr,
@@ -709,6 +811,7 @@ impl WindowsInterceptor {
         observer: Arc<dyn RelayObserver>,
         nat: Arc<NatTable>,
         vpn_pid: Option<u32>,
+        udp_runtime: Option<tokio::runtime::Handle>,
     ) -> Result<Self, StartError> {
         // Install/start the signed WinDivert kernel driver before opening a
         // handle: on a fresh machine the service does not exist yet, and the
@@ -727,8 +830,26 @@ impl WindowsInterceptor {
             ));
         }
 
+        let divert = Arc::new(divert);
+        let replied = Arc::new(AtomicU64::new(0));
+        // The pump needs the WinDivert handle to inject replies, and the handle is
+        // owned by `Divert`, so the sink is built here rather than by the caller.
+        // Without a runtime handle (a caller that is not on the GUI runtime) UDP
+        // simply stays unproxied instead of the whole session failing.
+        let udp = udp_runtime.map(|runtime| {
+            UdpPump::new_with_runtime(
+                Proxy::new(socks_bind),
+                Arc::new(WindowsUdpSink {
+                    divert: divert.clone(),
+                    replied: replied.clone(),
+                }),
+                observer.clone(),
+                runtime,
+            )
+        });
+
         let inner = Arc::new(Inner {
-            divert: Arc::new(divert),
+            divert,
             nat,
             policy,
             observer,
@@ -740,6 +861,9 @@ impl WindowsInterceptor {
             dropped: AtomicU64::new(0),
             unidentified: AtomicU64::new(0),
             duplicate_syn: AtomicU64::new(0),
+            udp,
+            udp_sent: AtomicU64::new(0),
+            udp_replied: replied,
         });
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -776,7 +900,14 @@ impl Interceptor for WindowsInterceptor {
 
     fn describe(&self) -> String {
         let processes = self.inner.policy.describe();
-        format!("{processes} (relay tcp/{})", self.inner.relay_port)
+        // The transport list is honest about the UDP pump: without a runtime handle
+        // it does not exist and UDP goes out directly.
+        let transports = if self.inner.udp.is_some() {
+            "tcp+udp"
+        } else {
+            "tcp"
+        };
+        format!("{processes} (relay {transports}/{})", self.inner.relay_port)
     }
 
     fn clone_handle(&self) -> Arc<dyn Sweepable> {
@@ -828,6 +959,22 @@ impl Interceptor for WindowsInterceptor {
                 "per-process proxy: reflected {duplicates} duplicate SYN(s) for flows that were already tracked"
             );
         }
+        // UDP flow tasks run on the GUI runtime, so they have to be cancelled
+        // explicitly: they hold sockets to the SOCKS relay that would otherwise
+        // outlive the session and keep the association open.
+        if let Some(udp) = &self.inner.udp {
+            udp.stop();
+            let stats = udp.stats();
+            let sent = self.inner.udp_sent.load(Ordering::Relaxed);
+            let replied = self.inner.udp_replied.load(Ordering::Relaxed);
+            log::debug!(
+                "per-process proxy: udp {sent} datagram(s) forwarded over {} flow(s), {replied} reply(s) injected ({} flow(s) closed, {} failed, {} dropped)",
+                stats.opened.load(Ordering::Relaxed),
+                stats.closed.load(Ordering::Relaxed),
+                stats.failed.load(Ordering::Relaxed),
+                stats.dropped.load(Ordering::Relaxed)
+            );
+        }
     }
 }
 
@@ -843,6 +990,43 @@ impl Drop for WindowsInterceptor {
     }
 }
 
+/// Injects a proxied UDP reply back into the application's socket.
+///
+/// The application's socket is still `connect()`ed to the real destination (it was
+/// never redirected — there is no handshake to redirect), so the only way to
+/// satisfy it is a synthesised inbound datagram carrying the destination's address
+/// and port.
+struct WindowsUdpSink {
+    divert: Arc<Divert>,
+    replied: Arc<AtomicU64>,
+}
+
+impl udp::UdpSink for WindowsUdpSink {
+    fn deliver(&self, client: SocketAddr, reply: udp::UdpReply) {
+        let Some(datagram) = packet::build_udp_datagram(
+            reply.source.ip(),
+            reply.source.port(),
+            client.ip(),
+            client.port(),
+            &reply.payload,
+        ) else {
+            return;
+        };
+        let mut addr = Address {
+            timestamp: 0,
+            bits: 0,
+            reserved: 0,
+            data: [0; 64],
+        };
+        // Inbound, because the driver would otherwise treat it as another
+        // application packet and the filter would capture it again.
+        addr.set_outbound(false);
+        addr.set_checksums_valid(false, packet::PROTO_UDP);
+        self.divert.send(&datagram, datagram.len() as u32, &addr);
+        self.replied.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 struct SweepHandle {
     inner: Arc<Inner>,
 }
@@ -851,6 +1035,9 @@ impl Sweepable for SweepHandle {
     fn sweep(&self) {
         self.inner.state.sweep();
         self.inner.resolver.sweep();
+        if let Some(udp) = &self.inner.udp {
+            udp.sweep();
+        }
     }
 }
 
@@ -990,19 +1177,95 @@ impl Inner {
         *vpn == Some(pid)
     }
 
+    /// Decide a captured outbound UDP datagram: proxy it, or let it through.
+    ///
+    /// UDP has no handshake, so there is nothing to reflect. The datagram is
+    /// consumed here (the application must not also send it directly, or a DNS
+    /// query would leak outside the tunnel) and handed to the pump, which answers
+    /// later through [`UdpSink::deliver`] — a synthesised inbound datagram that
+    /// looks like a reply from the original destination.
+    ///
+    /// A datagram we cannot attribute is *forwarded*, not dropped: losing traffic
+    /// is worse than leaking one datagram, and the process attribution may simply
+    /// not have caught up yet.
+    fn handle_udp(&self, packet: &mut [u8], addr: &mut Address, info: &PacketInfo) {
+        let Some(udp) = self.udp.as_ref() else {
+            self.divert.send(packet, packet.len() as u32, addr);
+            return;
+        };
+        // Never capture the relay's own traffic, the VPN client's tunnel, or
+        // anything loopback; the filter already hides loopback, this covers a
+        // non-loopback SOCKS endpoint.
+        if let Some(socks) = self.socks {
+            if info.destination == socks {
+                self.divert.send(packet, packet.len() as u32, addr);
+                return;
+            }
+        }
+        let key = FlowKey {
+            local: info.source,
+            local_port: info.source_port,
+            remote: info.destination,
+            remote_port: info.destination_port,
+        };
+        let pid = match self
+            .resolver
+            .resolve_udp(info.source_port, info.destination)
+        {
+            Some(pid) => pid,
+            None => {
+                // Not attributable yet: forward, and let the next datagram of the
+                // flow (DNS retries in well under a second) be captured instead.
+                self.unidentified.fetch_add(1, Ordering::Relaxed);
+                self.divert.send(packet, packet.len() as u32, addr);
+                return;
+            }
+        };
+        if self.is_excluded_pid(pid) {
+            self.divert.send(packet, packet.len() as u32, addr);
+            return;
+        }
+        let Some(name) = process_name(pid) else {
+            self.divert.send(packet, packet.len() as u32, addr);
+            return;
+        };
+        if !self.policy.matches(&name) || super::is_vpn_client(&name) {
+            self.divert.send(packet, packet.len() as u32, addr);
+            return;
+        }
+        let key = UdpFlowKey {
+            client: SocketAddr::new(key.local, key.local_port),
+            target: SocketAddr::new(key.remote, key.remote_port),
+        };
+        let payload = &packet[info.transport_offset + 8..info.total_len];
+        self.udp_sent.fetch_add(1, Ordering::Relaxed);
+        udp.forward(
+            UdpFlowRequest {
+                key,
+                target: Target::new(key.target.ip(), key.target.port()),
+                process: Some(name),
+            },
+            payload,
+        );
+    }
+
     fn handle(
         &self,
         packet: &mut [u8],
         addr: &mut Address,
         pending: &SyncSender<(Vec<u8>, Address)>,
     ) {
-        let Some(info) = packet::parse(packet) else {
+        let Some(info) = packet::parse_any(packet) else {
             // Fragments and unknown header chains: forward untouched rather than
             // drop, and count them.
             self.dropped.fetch_add(1, Ordering::Relaxed);
             self.divert.send(packet, packet.len() as u32, addr);
             return;
         };
+        if info.is_udp() {
+            self.handle_udp(packet, addr, &info);
+            return;
+        }
 
         // 1) Relay -> application. The relay's reply packet has the relay port as
         //    its source port; un-swap and restore the application's destination
@@ -1018,7 +1281,7 @@ impl Inner {
                 packet::set_source_port(packet, &info, entry.target.port);
                 packet::update_checksums(packet, &info);
                 addr.set_outbound(false);
-                addr.set_checksums_valid(info.is_v6);
+                addr.set_checksums_valid(info.is_v6, info.protocol);
                 self.divert.send(packet, packet.len() as u32, addr);
             } else {
                 self.divert.send(packet, packet.len() as u32, addr);
@@ -1222,7 +1485,7 @@ impl Inner {
         // the `outbound` filter can never pick it up again. Marking it would only
         // make the driver decrement the TTL, and drop the packet outright when the
         // application set TTL=1.
-        addr.set_checksums_valid(info.is_v6);
+        addr.set_checksums_valid(info.is_v6, info.protocol);
         self.divert.send(packet, packet.len() as u32, addr);
     }
 }
@@ -1246,9 +1509,13 @@ mod tests {
         // The reflected packet is reinjected as inbound with recomputed checksums;
         // it must never be marked impostor, because the driver would then decrement
         // the TTL and drop an incoming TTL=1 packet.
-        addr.set_checksums_valid(false);
+        addr.set_checksums_valid(false, packet::PROTO_TCP);
         assert!(addr.bits & (1 << BIT_IP_CHECKSUM) != 0);
         assert!(addr.bits & (1 << BIT_TCP_CHECKSUM) != 0);
+        assert!(
+            addr.bits & (1 << BIT_UDP_CHECKSUM) == 0,
+            "a TCP packet must not claim a valid UDP checksum"
+        );
         assert!(addr.bits & (1 << BIT_IMPOSTOR) == 0);
         addr.set_outbound(false);
         assert!(!addr.is_outbound());

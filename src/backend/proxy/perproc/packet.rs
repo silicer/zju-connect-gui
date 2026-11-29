@@ -28,6 +28,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub const PROTO_TCP: u8 = 6;
+pub const PROTO_UDP: u8 = 17;
 
 pub const TCP_FIN: u8 = 0x01;
 pub const TCP_SYN: u8 = 0x02;
@@ -86,6 +87,21 @@ impl PacketInfo {
     pub fn is_new_connection(&self) -> bool {
         self.is_syn() && !self.is_ack()
     }
+    /// Offset of the checksum field inside the transport header.
+    ///
+    /// TCP keeps it at 16, UDP at 6. Everything else in the rewriting path is
+    /// shared, so this is the only place the protocol matters.
+    pub fn checksum_offset(&self) -> usize {
+        if self.protocol == PROTO_UDP {
+            6
+        } else {
+            16
+        }
+    }
+    /// Whether this packet carries a UDP datagram.
+    pub fn is_udp(&self) -> bool {
+        self.protocol == PROTO_UDP
+    }
 }
 
 fn be16(p: &[u8], at: usize) -> u16 {
@@ -116,6 +132,69 @@ fn skip_v6_extensions(packet: &[u8], total: usize) -> Option<(u8, usize)> {
 
 /// Parse an unfragmented TCP packet. Fragments and other protocols yield `None`.
 pub fn parse(packet: &[u8]) -> Option<PacketInfo> {
+    let info = parse_ip(packet)?;
+    if info.protocol != PROTO_TCP {
+        return None;
+    }
+    let mut info = info;
+    let segment = info.total_len - info.transport_offset;
+    if segment < 20 {
+        return None;
+    }
+    let data_offset = (packet[info.transport_offset + 12] >> 4) as usize * 4;
+    if data_offset < 20 || data_offset > segment {
+        return None;
+    }
+    info.source_port = be16(packet, info.transport_offset);
+    info.destination_port = be16(packet, info.transport_offset + 2);
+    info.tcp_flags = packet[info.transport_offset + 13];
+    Some(info)
+}
+
+/// Parse an unfragmented UDP datagram. Fragments and other protocols yield `None`.
+///
+/// UDP packets are re-injected as inbound on Windows to deliver replies, so the
+/// same rewriting helpers have to work on them. They deliberately share
+/// [`PacketInfo`]: a UDP datagram has no flags, and `tcp_flags` stays 0, which
+/// makes `is_new_connection()` false — a datagram never opens a connection.
+pub fn parse_udp(packet: &[u8]) -> Option<PacketInfo> {
+    let info = parse_ip(packet)?;
+    if info.protocol != PROTO_UDP {
+        return None;
+    }
+    let segment = info.total_len - info.transport_offset;
+    // The UDP header is 8 bytes; a zero-length payload is legitimate (used by
+    // keep-alives and by discard-port probes) so the segment may be exactly 8.
+    if segment < 8 {
+        return None;
+    }
+    let mut info = info;
+    info.source_port = be16(packet, info.transport_offset);
+    info.destination_port = be16(packet, info.transport_offset + 2);
+    // Reject a length field that disagrees with the IP header: a datagram whose
+    // real extent we cannot determine must not be rewritten.
+    let declared = be16(packet, info.transport_offset + 4) as usize;
+    if declared != segment {
+        return None;
+    }
+    Some(info)
+}
+
+/// Parse a TCP packet or a UDP datagram, whichever the packet carries.
+///
+/// The Windows capture path needs the protocol before it can decide anything, so
+/// it uses this instead of the TCP-only [`parse`].
+pub fn parse_any(packet: &[u8]) -> Option<PacketInfo> {
+    match parse_ip(packet)?.protocol {
+        PROTO_TCP => parse(packet),
+        PROTO_UDP => parse_udp(packet),
+        _ => None,
+    }
+}
+
+/// Walk the IP header and fill in everything that does not depend on the
+/// transport protocol.
+fn parse_ip(packet: &[u8]) -> Option<PacketInfo> {
     if packet.len() < 20 {
         return None;
     }
@@ -191,20 +270,6 @@ pub fn parse(packet: &[u8]) -> Option<PacketInfo> {
 
     info.total_len = total;
     info.transport_offset = transport_offset;
-    let segment = total - transport_offset;
-    if info.protocol != PROTO_TCP {
-        return None;
-    }
-    if segment < 20 {
-        return None;
-    }
-    let data_offset = (packet[transport_offset + 12] >> 4) as usize * 4;
-    if data_offset < 20 || data_offset > segment {
-        return None;
-    }
-    info.source_port = be16(packet, transport_offset);
-    info.destination_port = be16(packet, transport_offset + 2);
-    info.tcp_flags = packet[transport_offset + 13];
     Some(info)
 }
 
@@ -227,7 +292,8 @@ pub fn set_destination_port(packet: &mut [u8], info: &PacketInfo, port: u16) {
     put16(packet, info.transport_offset + 2, port);
 }
 
-/// Recompute the IPv4 header checksum (when applicable) and the TCP checksum.
+/// Recompute the IPv4 header checksum (when applicable) and the transport
+/// checksum (TCP or UDP, depending on [`PacketInfo::protocol`]).
 pub fn update_checksums(packet: &mut [u8], info: &PacketInfo) {
     if packet.len() < info.total_len {
         return;
@@ -243,22 +309,30 @@ pub fn update_checksums(packet: &mut [u8], info: &PacketInfo) {
         let checksum = !fold(sum(&packet[..info.ip_header_len], 0));
         put16(packet, 10, checksum);
     }
-    let at = info.transport_offset + 16;
+    let at = info.transport_offset + info.checksum_offset();
     put16(packet, at, 0);
-    let checksum = !fold(transport_sum(packet, info));
+    let mut checksum = !fold(transport_sum(packet, info));
+    if checksum == 0 && info.is_udp() {
+        // For UDP a zero checksum means "not computed", which the receiver must
+        // accept as valid but which would also silently disable integrity
+        // checking. RFC 768 requires the all-ones form instead.
+        checksum = 0xFFFF;
+    }
     put16(packet, at, checksum);
 }
 
-/// One's complement checksum over pseudo header + TCP segment, without folding.
+/// One's complement checksum over pseudo header + transport segment, without
+/// folding.
 fn transport_sum(packet: &[u8], info: &PacketInfo) -> u64 {
     let segment_len = info.total_len - info.transport_offset;
+    let protocol = info.protocol as u64;
     let mut s: u64 = if info.is_v6 {
         sum(&packet[8..40], 0)
             + (segment_len >> 16) as u64
             + (segment_len & 0xFFFF) as u64
-            + PROTO_TCP as u64
+            + protocol
     } else {
-        sum(&packet[12..20], 0) + PROTO_TCP as u64 + segment_len as u64
+        sum(&packet[12..20], 0) + protocol + segment_len as u64
     };
     s = sum(&packet[info.transport_offset..info.total_len], s);
     s
@@ -269,17 +343,22 @@ pub fn transport_checksum(packet: &[u8], info: &PacketInfo) -> u16 {
     !fold(transport_sum(packet, info))
 }
 
-/// True when the IPv4 header checksum (if any) and the TCP checksum are valid.
+/// True when the IPv4 header checksum (if any) and the transport checksum are
+/// valid.
 ///
 /// Both are one's-complement sums that include the checksum field itself, so a
 /// correct packet folds to `0xFFFF` (the header) or `0` (the transport checksum
-/// after inversion).
+/// after inversion). A zero UDP checksum is legitimate ("not computed" per RFC
+/// 768), so it is accepted as valid rather than reported as corruption.
 pub fn verify_checksums(packet: &[u8], info: &PacketInfo) -> bool {
     if packet.len() < info.total_len {
         return false;
     }
     if !info.is_v6 && fold(sum(&packet[..info.ip_header_len], 0)) != 0xFFFF {
         return false;
+    }
+    if info.is_udp() && be16(packet, info.transport_offset + 6) == 0 {
+        return true;
     }
     transport_checksum(packet, info) == 0
 }
@@ -300,6 +379,150 @@ fn fold(mut s: u64) -> u16 {
         s = (s & 0xFFFF) + (s >> 16);
     }
     s as u16
+}
+
+/// Build the IPv4/IPv6 header + TCP header + payload of one re-injected packet.
+///
+/// Only used for the reply path: an intercepted reply is synthesised from scratch
+/// rather than rewritten from a captured packet (on Linux nothing is captured at
+/// all, so a reply has to be constructed). The return value is a complete packet
+/// with valid checksums, ready for `WinDivertSend`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_tcp_segment(
+    source: IpAddr,
+    source_port: u16,
+    destination: IpAddr,
+    destination_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    let is_v6 = matches!(source, IpAddr::V6(_));
+    if is_v6 != matches!(destination, IpAddr::V6(_)) {
+        return None;
+    }
+    let ip_header_len = if is_v6 { 40 } else { 20 };
+    let total = ip_header_len + 20 + payload.len();
+    if total > u16::MAX as usize {
+        return None;
+    }
+    let mut packet = vec![0u8; total];
+    if is_v6 {
+        packet[0] = 0x60;
+        put16(&mut packet, 4, (total - ip_header_len) as u16);
+        packet[6] = PROTO_TCP;
+        packet[7] = 64;
+        if let IpAddr::V6(address) = source {
+            packet[8..24].copy_from_slice(&address.octets());
+        }
+        if let IpAddr::V6(address) = destination {
+            packet[24..40].copy_from_slice(&address.octets());
+        }
+    } else {
+        packet[0] = 0x45;
+        put16(&mut packet, 2, total as u16);
+        packet[8] = 64;
+        packet[9] = PROTO_TCP;
+        if let IpAddr::V4(address) = source {
+            packet[12..16].copy_from_slice(&address.octets());
+        }
+        if let IpAddr::V4(address) = destination {
+            packet[16..20].copy_from_slice(&address.octets());
+        }
+    }
+    let at = ip_header_len;
+    put16(&mut packet, at, source_port);
+    put16(&mut packet, at + 2, destination_port);
+    packet[at + 4..at + 8].copy_from_slice(&seq.to_be_bytes());
+    packet[at + 8..at + 12].copy_from_slice(&ack.to_be_bytes());
+    packet[at + 12] = 0x50;
+    packet[at + 13] = flags;
+    // A window sized so a peer never stalls waiting for one: the application reads
+    // through its own socket immediately, so the advertised window only matters for
+    // the round trip.
+    put16(&mut packet, at + 14, 0xFFFF);
+    packet[at + 20..].copy_from_slice(payload);
+    let info = PacketInfo {
+        is_v6,
+        ip_header_len,
+        total_len: total,
+        protocol: PROTO_TCP,
+        transport_offset: ip_header_len,
+        source,
+        destination,
+        source_port,
+        destination_port,
+        tcp_flags: flags,
+    };
+    update_checksums(&mut packet, &info);
+    Some(packet)
+}
+
+/// Build one re-injected UDP datagram (IPv4 or IPv6) with valid checksums.
+///
+/// Used to hand a proxied UDP reply back to the application on Windows, where the
+/// application's socket is still `connect()`ed to the real destination and only an
+/// injected packet can satisfy it.
+pub fn build_udp_datagram(
+    source: IpAddr,
+    source_port: u16,
+    destination: IpAddr,
+    destination_port: u16,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    let is_v6 = matches!(source, IpAddr::V6(_));
+    if is_v6 != matches!(destination, IpAddr::V6(_)) {
+        return None;
+    }
+    let ip_header_len = if is_v6 { 40 } else { 20 };
+    let total = ip_header_len + 8 + payload.len();
+    if total > u16::MAX as usize {
+        return None;
+    }
+    let mut packet = vec![0u8; total];
+    if is_v6 {
+        packet[0] = 0x60;
+        put16(&mut packet, 4, (total - ip_header_len) as u16);
+        packet[6] = PROTO_UDP;
+        packet[7] = 64;
+        if let IpAddr::V6(address) = source {
+            packet[8..24].copy_from_slice(&address.octets());
+        }
+        if let IpAddr::V6(address) = destination {
+            packet[24..40].copy_from_slice(&address.octets());
+        }
+    } else {
+        packet[0] = 0x45;
+        put16(&mut packet, 2, total as u16);
+        packet[8] = 64;
+        packet[9] = PROTO_UDP;
+        if let IpAddr::V4(address) = source {
+            packet[12..16].copy_from_slice(&address.octets());
+        }
+        if let IpAddr::V4(address) = destination {
+            packet[16..20].copy_from_slice(&address.octets());
+        }
+    }
+    let at = ip_header_len;
+    put16(&mut packet, at, source_port);
+    put16(&mut packet, at + 2, destination_port);
+    put16(&mut packet, at + 4, (8 + payload.len()) as u16);
+    packet[at + 8..].copy_from_slice(payload);
+    let info = PacketInfo {
+        is_v6,
+        ip_header_len,
+        total_len: total,
+        protocol: PROTO_UDP,
+        transport_offset: ip_header_len,
+        source,
+        destination,
+        source_port,
+        destination_port,
+        tcp_flags: 0,
+    };
+    update_checksums(&mut packet, &info);
+    Some(packet)
 }
 
 #[cfg(test)]
@@ -340,6 +563,203 @@ mod tests {
         let info = parse(&packet).expect("parses");
         update_checksums(&mut packet, &info);
         packet
+    }
+
+    /// Build an IPv4 UDP datagram with correct checksums.
+    pub fn udp_v4(src: [u8; 4], sport: u16, dst: [u8; 4], dport: u16, payload: &[u8]) -> Vec<u8> {
+        let total = 20 + 8 + payload.len();
+        let mut packet = vec![0u8; total];
+        packet[0] = 0x45;
+        put16(&mut packet, 2, total as u16);
+        packet[8] = 64;
+        packet[9] = PROTO_UDP;
+        packet[12..16].copy_from_slice(&src);
+        packet[16..20].copy_from_slice(&dst);
+        put16(&mut packet, 20, sport);
+        put16(&mut packet, 22, dport);
+        put16(&mut packet, 24, (8 + payload.len()) as u16);
+        packet[28..].copy_from_slice(payload);
+        let info = parse_udp(&packet).expect("parses");
+        update_checksums(&mut packet, &info);
+        packet
+    }
+
+    /// Build an IPv6 UDP datagram with correct checksums.
+    pub fn udp_v6(src: Ipv6Addr, sport: u16, dst: Ipv6Addr, dport: u16, payload: &[u8]) -> Vec<u8> {
+        let total = 40 + 8 + payload.len();
+        let mut packet = vec![0u8; total];
+        packet[0] = 0x60;
+        put16(&mut packet, 4, (8 + payload.len()) as u16);
+        packet[6] = PROTO_UDP;
+        packet[7] = 64;
+        packet[8..24].copy_from_slice(&src.octets());
+        packet[24..40].copy_from_slice(&dst.octets());
+        put16(&mut packet, 40, sport);
+        put16(&mut packet, 42, dport);
+        put16(&mut packet, 44, (8 + payload.len()) as u16);
+        packet[48..].copy_from_slice(payload);
+        let info = parse_udp(&packet).expect("parses");
+        update_checksums(&mut packet, &info);
+        packet
+    }
+
+    #[test]
+    fn parses_ipv4_udp_fields() {
+        let packet = udp_v4([192, 168, 1, 10], 50000, [10, 1, 2, 3], 53, b"\x01\x02");
+        let info = parse_udp(&packet).expect("parses");
+        assert!(info.is_udp());
+        assert!(!info.is_tcp());
+        assert_eq!(info.source, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)));
+        assert_eq!(info.destination, IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)));
+        assert_eq!(info.source_port, 50000);
+        assert_eq!(info.destination_port, 53);
+        assert_eq!(info.checksum_offset(), 6);
+        assert!(verify_checksums(&packet, &info));
+        // A datagram never opens a connection: every packet of a UDP flow looks
+        // like the first one, which is why the pump keys flows on the four-tuple.
+        assert!(!info.is_new_connection());
+        // `parse` is TCP-only and must keep rejecting UDP.
+        assert!(parse(&packet).is_none());
+    }
+
+    #[test]
+    fn parse_udp_accepts_an_empty_payload_but_rejects_a_bad_length() {
+        let packet = udp_v4([192, 168, 1, 10], 50000, [10, 1, 2, 3], 53, &[]);
+        let info = parse_udp(&packet).expect("a zero-length datagram is legal");
+        assert_eq!(info.total_len, 28);
+        assert!(verify_checksums(&packet, &info));
+
+        // The UDP length field must agree with the IP total length; a mismatch means
+        // we cannot know the datagram's real extent, so it must not be rewritten.
+        let mut lying = packet.clone();
+        put16(&mut lying, 24, 400);
+        assert!(parse_udp(&lying).is_none());
+    }
+
+    #[test]
+    fn parses_ipv6_udp_fields() {
+        let packet = udp_v6(
+            Ipv6Addr::LOCALHOST,
+            50002,
+            "2001:db8::1".parse().unwrap(),
+            53,
+            b"query",
+        );
+        let info = parse_udp(&packet).expect("parses");
+        assert!(info.is_v6);
+        assert!(info.is_udp());
+        assert_eq!(info.source_port, 50002);
+        assert_eq!(info.destination_port, 53);
+        assert!(verify_checksums(&packet, &info));
+    }
+
+    #[test]
+    fn a_built_udp_datagram_is_a_valid_packet() {
+        // This is the Windows reply path: the application's socket is still
+        // connected to the real destination, so a reply has to be synthesised and
+        // injected. It must parse, verify, and carry the original four-tuple.
+        let packet = build_udp_datagram(
+            IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)),
+            53,
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+            50000,
+            b"answer",
+        )
+        .expect("builds");
+        let info = parse_udp(&packet).expect("parses");
+        assert_eq!(info.source, IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)));
+        assert_eq!(info.source_port, 53);
+        assert_eq!(info.destination_port, 50000);
+        assert_eq!(
+            &packet[info.transport_offset + 8..],
+            b"answer",
+            "the payload must be placed right after the UDP header"
+        );
+        assert!(verify_checksums(&packet, &info));
+
+        let v6 = build_udp_datagram(
+            "2001:db8::1".parse().unwrap(),
+            53,
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            50000,
+            b"answer",
+        )
+        .expect("builds");
+        let info = parse_udp(&v6).expect("parses");
+        assert!(info.is_v6);
+        assert!(verify_checksums(&v6, &info));
+
+        // Mixed families cannot be framed at all.
+        assert!(build_udp_datagram(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            1,
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            1,
+            b""
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn a_built_tcp_segment_is_a_valid_packet() {
+        let packet = build_tcp_segment(
+            IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)),
+            3389,
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+            50000,
+            1000,
+            2000,
+            TCP_SYN | TCP_ACK,
+            &[],
+        )
+        .expect("builds");
+        let info = parse(&packet).expect("parses");
+        assert_eq!(info.source, IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)));
+        assert_eq!(info.source_port, 3389);
+        assert_eq!(info.destination_port, 50000);
+        assert!(info.is_syn() && info.is_ack());
+        assert_eq!(
+            u32::from_be_bytes([packet[24], packet[25], packet[26], packet[27]]),
+            1000,
+            "the sequence number must be written into the TCP header"
+        );
+        assert_eq!(
+            u16::from_be_bytes([packet[34], packet[35]]),
+            0xFFFF,
+            "the advertised window must be non-zero or the peer stalls"
+        );
+        assert!(verify_checksums(&packet, &info));
+    }
+
+    #[test]
+    fn checksums_use_the_transport_protocol_from_the_packet() {
+        // A UDP datagram rewritten with a TCP pseudo header would verify as
+        // corrupt; with the protocol taken from `PacketInfo` it must still verify.
+        let mut packet = udp_v4([192, 168, 1, 10], 50000, [10, 1, 2, 3], 53, b"payload");
+        let info = parse_udp(&packet).expect("parses");
+        swap_addresses(&mut packet, &info);
+        set_destination_port(&mut packet, &info, 40001);
+        update_checksums(&mut packet, &info);
+        let rewritten = parse_udp(&packet).expect("parses");
+        assert_eq!(rewritten.destination_port, 40001);
+        assert!(
+            verify_checksums(&packet, &rewritten),
+            "the pseudo header must use IPPROTO_UDP (17), not IPPROTO_TCP (6)"
+        );
+    }
+
+    #[test]
+    fn a_zero_udp_checksum_is_accepted_as_valid() {
+        // RFC 768: zero means "not computed". Treating it as corruption would reject
+        // datagrams from stacks that legitimately omit the checksum.
+        let mut packet = udp_v4([192, 168, 1, 10], 50000, [10, 1, 2, 3], 53, b"x");
+        let info = parse_udp(&packet).expect("parses");
+        put16(&mut packet, info.transport_offset + 6, 0);
+        assert!(verify_checksums(&packet, &info));
+
+        // A non-zero wrong checksum is still corruption.
+        put16(&mut packet, info.transport_offset + 6, 0x1234);
+        assert!(!verify_checksums(&packet, &info));
     }
 
     #[test]

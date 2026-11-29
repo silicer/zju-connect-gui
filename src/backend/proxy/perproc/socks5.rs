@@ -27,6 +27,7 @@ const AUTH_VERSION: u8 = 0x01;
 const METHOD_NO_AUTH: u8 = 0x00;
 const METHOD_USER_PASS: u8 = 0x02;
 const CMD_CONNECT: u8 = 0x01;
+const CMD_ASSOCIATE: u8 = 0x03;
 const ATYP_IPV4: u8 = 0x01;
 const ATYP_DOMAIN: u8 = 0x03;
 const ATYP_IPV6: u8 = 0x04;
@@ -173,6 +174,28 @@ async fn handshake(
     addr: SocketAddr,
     target: &Target,
 ) -> Result<TcpStream, SocksError> {
+    let mut stream = open_control_stream(proxy, addr).await?;
+    let request = request_for(CMD_CONNECT, target)?;
+    stream.write_all(&request).await?;
+    let (code, relay) = read_reply_head(&mut stream).await?;
+    if code != 0 {
+        return Err(SocksError::Rejected {
+            code,
+            destination: target.describe(),
+        });
+    }
+    // The reply carries the address the proxy bound. For CONNECT it is irrelevant,
+    // for ASSOCIATE it is the relay endpoint — the shared reader returns it and
+    // each caller decides what to do with it.
+    let _ = relay;
+    Ok(stream)
+}
+
+/// Connect to the proxy and complete the version/authentication exchange.
+///
+/// Shared by `CONNECT` and `UDP ASSOCIATE`: both start with the same greeting, and
+/// a second hand-written copy of it would drift.
+async fn open_control_stream(proxy: &Proxy, addr: SocketAddr) -> Result<TcpStream, SocksError> {
     let mut stream = TcpStream::connect(addr).await.map_err(|err| {
         SocksError::Io(io::Error::new(
             err.kind(),
@@ -215,10 +238,14 @@ async fn handshake(
             )))
         }
     }
+    Ok(stream)
+}
 
+/// Build a `VER, CMD, RSV, ATYP, ADDR, PORT` request.
+fn request_for(command: u8, target: &Target) -> Result<Vec<u8>, SocksError> {
     let mut request = Vec::with_capacity(262);
     request.push(VERSION);
-    request.push(CMD_CONNECT);
+    request.push(command);
     request.push(0x00);
     match target.host.as_deref().filter(|host| !host.is_empty()) {
         Some(host) => {
@@ -246,45 +273,62 @@ async fn handshake(
         },
     }
     request.extend_from_slice(&target.port.to_be_bytes());
-    stream.write_all(&request).await?;
+    Ok(request)
+}
 
+/// Read `VER, REP, RSV, ATYP, BND.ADDR, BND.PORT` from a reply.
+///
+/// Returns the reply code together with the bound address, which is the UDP relay
+/// endpoint for `UDP ASSOCIATE` and meaningless for `CONNECT`. A domain-typed
+/// bound address yields `None`: both of our request forms send an address, so the
+/// proxy answers with one, and resolving a name here would need DNS we do not have.
+async fn read_reply_head(stream: &mut TcpStream) -> Result<(u8, Option<SocketAddr>), SocksError> {
     let mut head = [0u8; 4];
     stream.read_exact(&mut head).await?;
     if head[0] != VERSION {
         return Err(SocksError::Protocol(format!(
-            "CONNECT reply has version {:#04x}",
+            "reply has version {:#04x}",
             head[0]
         )));
     }
-    if head[1] != 0 {
-        return Err(SocksError::Rejected {
-            code: head[1],
-            destination: target.describe(),
-        });
-    }
-    // Consume the bound address so the stream is positioned at payload.
+    let code = head[1];
     match head[3] {
         ATYP_IPV4 => {
-            let mut skip = [0u8; 6];
-            stream.read_exact(&mut skip).await?;
+            let mut body = [0u8; 6];
+            stream.read_exact(&mut body).await?;
+            let ip = Ipv4Addr::new(body[0], body[1], body[2], body[3]);
+            Ok((
+                code,
+                Some(SocketAddr::new(
+                    IpAddr::V4(ip),
+                    u16::from_be_bytes([body[4], body[5]]),
+                )),
+            ))
         }
         ATYP_IPV6 => {
-            let mut skip = [0u8; 18];
-            stream.read_exact(&mut skip).await?;
+            let mut body = [0u8; 18];
+            stream.read_exact(&mut body).await?;
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&body[..16]);
+            Ok((
+                code,
+                Some(SocketAddr::new(
+                    IpAddr::V6(Ipv6Addr::from(octets)),
+                    u16::from_be_bytes([body[16], body[17]]),
+                )),
+            ))
         }
         ATYP_DOMAIN => {
             let mut len = [0u8; 1];
             stream.read_exact(&mut len).await?;
             let mut skip = vec![0u8; len[0] as usize + 2];
             stream.read_exact(&mut skip).await?;
+            Ok((code, None))
         }
-        other => {
-            return Err(SocksError::Protocol(format!(
-                "CONNECT reply has unknown address type {other:#04x}"
-            )))
-        }
+        other => Err(SocksError::Protocol(format!(
+            "reply has unknown address type {other:#04x}"
+        ))),
     }
-    Ok(stream)
 }
 
 async fn authenticate(stream: &mut TcpStream, proxy: &Proxy) -> Result<(), SocksError> {
@@ -317,6 +361,162 @@ async fn authenticate(stream: &mut TcpStream, proxy: &Proxy) -> Result<(), Socks
         ));
     }
     Ok(())
+}
+
+/// A live SOCKS5 `UDP ASSOCIATE` session.
+///
+/// RFC 1928 does not associate UDP with the TCP connection carrying the reply —
+/// the association exists for exactly as long as that TCP connection is open. So
+/// the control stream is owned here and dropped together with the association;
+/// losing it silently means every later datagram is dropped by the proxy.
+///
+/// One association carries every UDP flow of one process: the destination travels
+/// in each datagram's header, so nothing is bound per target. `relay` is where the
+/// datagrams have to be sent (the `BND.ADDR:BND.PORT` of the reply).
+#[derive(Debug)]
+pub struct UdpAssociation {
+    control: TcpStream,
+    relay: SocketAddr,
+}
+
+impl UdpAssociation {
+    /// Ask the proxy for a UDP relay endpoint.
+    ///
+    /// The request carries `0.0.0.0:0` as the client address, which tells the
+    /// proxy "do not filter on my source address/port" (RFC 1928 §6: the client
+    /// may not know them yet). zju-connect's SOCKS5 layer runs
+    /// `things-go/go-socks5`, whose `handleAssociate` treats an unspecified
+    /// address as "accept datagrams from anywhere", so this is the form that
+    /// works with it.
+    pub async fn open(proxy: &Proxy) -> Result<Self, SocksError> {
+        Self::open_with_timeout(proxy, DEFAULT_HANDSHAKE_TIMEOUT).await
+    }
+
+    pub async fn open_with_timeout(proxy: &Proxy, timeout: Duration) -> Result<Self, SocksError> {
+        let addr = proxy.addr.ok_or(SocksError::NotConfigured)?;
+        match tokio::time::timeout(timeout, associate(proxy, addr)).await {
+            Ok(result) => result,
+            Err(_) => Err(SocksError::Protocol(format!(
+                "UDP ASSOCIATE with {addr} timed out after {timeout:?}"
+            ))),
+        }
+    }
+
+    /// Address the proxy told us to send datagrams to.
+    pub fn relay(&self) -> SocketAddr {
+        self.relay
+    }
+
+    /// Whether the TCP control connection is still alive.
+    ///
+    /// A closed association makes every datagram silently disappear on the proxy
+    /// side, so the UDP relay polls this to decide when to re-associate instead
+    /// of forwarding into a dead session.
+    pub fn is_alive(&mut self) -> bool {
+        // `try_read` on a stream with nothing pending reports `WouldBlock` while
+        // the peer is alive and `Ok(0)`/an error once it closed.
+        let mut probe = [0u8; 1];
+        matches!(
+            self.control.try_read(&mut probe),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock
+        )
+    }
+}
+
+async fn associate(proxy: &Proxy, addr: SocketAddr) -> Result<UdpAssociation, SocksError> {
+    let mut stream = open_control_stream(proxy, addr).await?;
+    // DST.ADDR = 0.0.0.0, DST.PORT = 0: "I will send from an address I do not know
+    // yet", which is what a client behind any NAT must say.
+    let request = [VERSION, CMD_ASSOCIATE, 0x00, ATYP_IPV4, 0, 0, 0, 0, 0, 0];
+    stream.write_all(&request).await?;
+    let (code, relay) = read_reply_head(&mut stream).await?;
+    if code != 0 {
+        return Err(SocksError::Rejected {
+            code,
+            destination: "UDP relay".to_string(),
+        });
+    }
+    let relay = relay.ok_or_else(|| {
+        SocksError::Protocol("UDP ASSOCIATE reply carried no relay address".to_string())
+    })?;
+    // A proxy on another host may answer with a wildcard address meaning "send it
+    // to me". 0.0.0.0 is not a usable destination, so fall back to the proxy's own
+    // address with the returned port.
+    let relay = if relay.ip().is_unspecified() {
+        SocketAddr::new(addr.ip(), relay.port())
+    } else {
+        relay
+    };
+    Ok(UdpAssociation {
+        control: stream,
+        relay,
+    })
+}
+
+/// Longest SOCKS5 UDP header: RSV(2) + FRAG(1) + ATYP(1) + 16-byte address + port.
+pub const UDP_HEADER_MAX: usize = 22;
+
+/// Encode `payload` as a SOCKS5 UDP request datagram (RFC 1928 §10.1).
+///
+/// `FRAG` is always 0: this client never fragments, and a proxy that requires
+/// fragmentation support for a datagram this large is not one we can use — the
+/// alternative would be silently reassembling in the wrong order.
+pub fn encode_datagram(target: &Target, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(UDP_HEADER_MAX + payload.len());
+    out.extend_from_slice(&[0x00, 0x00, 0x00]); // RSV, RSV, FRAG
+    match target.ip {
+        IpAddr::V4(ip) => {
+            out.push(ATYP_IPV4);
+            out.extend_from_slice(&ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            out.push(ATYP_IPV6);
+            out.extend_from_slice(&ip.octets());
+        }
+    }
+    out.extend_from_slice(&target.port.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Split a SOCKS5 UDP datagram into its destination and payload.
+///
+/// `None` means "not something this client may forward": a truncated header, an
+/// unknown address type, or a non-zero `FRAG` (a fragment of a larger datagram,
+/// which we never asked the proxy to produce and cannot reassemble).
+pub fn decode_datagram(datagram: &[u8]) -> Option<(Target, &[u8])> {
+    if datagram.len() < 4 || datagram[0] != 0x00 || datagram[1] != 0x00 {
+        return None;
+    }
+    if datagram[2] != 0x00 {
+        return None;
+    }
+    let atyp = datagram[3];
+    let mut at = 4;
+    let ip = match atyp {
+        ATYP_IPV4 => {
+            let bytes = datagram.get(at..at + 4)?;
+            at += 4;
+            IpAddr::V4(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]))
+        }
+        ATYP_IPV6 => {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(datagram.get(at..at + 16)?);
+            at += 16;
+            IpAddr::V6(Ipv6Addr::from(octets))
+        }
+        // A name in a reply is legal but the SOCKS layer we talk to resolves
+        // names itself, so it always answers with an address. Reading one would
+        // only accept a datagram we have no way to compare against.
+        _ => return None,
+    };
+    let port_bytes = datagram.get(at..at + 2)?;
+    at += 2;
+    let port = u16::from_be_bytes([port_bytes[0], port_bytes[1]]);
+    Some((
+        Target::new(ip, port),
+        datagram.get(at..).unwrap_or_default(),
+    ))
 }
 
 /// Parse `host:port` / `[v6]:port` the way the rest of the app stores it.
@@ -528,5 +728,170 @@ mod tests {
         assert!(!rendered.contains("hunter2"), "{rendered}");
         assert!(rendered.contains("redacted"), "{rendered}");
         assert!(rendered.contains("user"));
+    }
+
+    #[test]
+    fn udp_datagrams_round_trip_through_the_header() {
+        let target = target("10.1.2.3", 53);
+        let datagram = encode_datagram(&target, b"query");
+        assert_eq!(datagram[..4], [0x00, 0x00, 0x00, ATYP_IPV4]);
+        let (decoded, payload) = decode_datagram(&datagram).expect("decodes");
+        assert_eq!(decoded.ip, "10.1.2.3".parse::<IpAddr>().unwrap());
+        assert_eq!(decoded.port, 53);
+        assert_eq!(payload, b"query");
+    }
+
+    #[test]
+    fn udp_datagrams_carry_ipv6_destinations() {
+        let mut target = target("::1", 5353);
+        target.ip = "2001:db8::1".parse().unwrap();
+        let datagram = encode_datagram(&target, b"v6");
+        assert_eq!(datagram[3], ATYP_IPV6);
+        let (decoded, payload) = decode_datagram(&datagram).expect("decodes");
+        assert_eq!(decoded.ip, "2001:db8::1".parse::<IpAddr>().unwrap());
+        assert_eq!(decoded.port, 5353);
+        assert_eq!(payload, b"v6");
+    }
+
+    #[test]
+    fn udp_datagrams_reject_fragments_and_short_headers() {
+        let target = target("10.1.2.3", 53);
+        let mut fragmented = encode_datagram(&target, b"x");
+        fragmented[2] = 1; // FRAG != 0: a fragment we cannot reassemble.
+        assert!(decode_datagram(&fragmented).is_none());
+        assert!(decode_datagram(&[0x00, 0x00, 0x00]).is_none());
+        assert!(decode_datagram(&[]).is_none());
+        // A v4 header that stops before the address does.
+        assert!(decode_datagram(&[0x00, 0x00, 0x00, ATYP_IPV4, 10, 1]).is_none());
+        // The reserved bytes and the address type both have to match the RFC.
+        let mut bad_reserved = encode_datagram(&target, b"x");
+        bad_reserved[0] = 1;
+        assert!(decode_datagram(&bad_reserved).is_none());
+        let mut bad_atyp = encode_datagram(&target, b"x");
+        bad_atyp[3] = 0x03;
+        assert!(decode_datagram(&bad_atyp).is_none());
+    }
+
+    #[test]
+    fn an_empty_udp_payload_still_decodes() {
+        let datagram = encode_datagram(&target("10.1.2.3", 53), &[]);
+        let (decoded, payload) = decode_datagram(&datagram).expect("decodes");
+        assert_eq!(decoded.port, 53);
+        assert!(payload.is_empty());
+    }
+
+    /// `UDP ASSOCIATE` against a scripted proxy: the reply's `BND.ADDR` is the
+    /// relay endpoint, and the association must survive as a live TCP connection.
+    #[tokio::test]
+    async fn udp_associate_reads_the_relay_endpoint() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tx.send(listener.local_addr().unwrap()).unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = [0u8; 2];
+            socket.read_exact(&mut head).await.unwrap();
+            let mut methods = vec![0u8; head[1] as usize];
+            socket.read_exact(&mut methods).await.unwrap();
+            socket.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut request = [0u8; 4];
+            socket.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[1], CMD_ASSOCIATE, "must ask for ASSOCIATE");
+            assert_eq!(request[3], ATYP_IPV4);
+            let mut wildcard = [0u8; 6];
+            socket.read_exact(&mut wildcard).await.unwrap();
+            assert_eq!(
+                wildcard,
+                [0, 0, 0, 0, 0, 0],
+                "an unspecified client address tells the proxy not to filter"
+            );
+            // Bound relay endpoint: 127.0.0.1:40000.
+            socket
+                .write_all(&[0x05, 0x00, 0x00, ATYP_IPV4, 127, 0, 0, 1, 0x9c, 0x40])
+                .await
+                .unwrap();
+            // Hold the control stream open until the test drops it.
+            let mut sink = [0u8; 1];
+            let _ = socket.read(&mut sink).await;
+        });
+        let addr = rx.await.unwrap();
+        let mut association = UdpAssociation::open(&Proxy::new(addr))
+            .await
+            .expect("associate must succeed");
+        assert_eq!(association.relay(), "127.0.0.1:40000".parse().unwrap());
+        assert!(association.is_alive(), "the control stream is open");
+        drop(association);
+        server.await.unwrap();
+    }
+
+    /// A wildcard `BND.ADDR` is not a sendable destination; the proxy's own host
+    /// with the returned port is.
+    #[tokio::test]
+    async fn a_wildcard_relay_address_falls_back_to_the_proxy_host() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tx.send(listener.local_addr().unwrap()).unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = [0u8; 2];
+            socket.read_exact(&mut head).await.unwrap();
+            let mut methods = vec![0u8; head[1] as usize];
+            socket.read_exact(&mut methods).await.unwrap();
+            socket.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut request = [0u8; 10];
+            socket.read_exact(&mut request).await.unwrap();
+            socket
+                .write_all(&[0x05, 0x00, 0x00, ATYP_IPV4, 0, 0, 0, 0, 0x1f, 0x90])
+                .await
+                .unwrap();
+            let mut sink = [0u8; 1];
+            let _ = socket.read(&mut sink).await;
+        });
+        let addr = rx.await.unwrap();
+        let association = UdpAssociation::open(&Proxy::new(addr))
+            .await
+            .expect("associate must succeed");
+        assert_eq!(
+            association.relay(),
+            SocketAddr::new(addr.ip(), 8080),
+            "0.0.0.0 must become the proxy's host, keeping the relay port"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_associate_reports_the_reply_code() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tx.send(listener.local_addr().unwrap()).unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = [0u8; 2];
+            socket.read_exact(&mut head).await.unwrap();
+            let mut methods = vec![0u8; head[1] as usize];
+            socket.read_exact(&mut methods).await.unwrap();
+            socket.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut request = [0u8; 10];
+            socket.read_exact(&mut request).await.unwrap();
+            // REP = 0x07: command not supported.
+            socket
+                .write_all(&[0x05, 0x07, 0x00, ATYP_IPV4, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+        });
+        let addr = rx.await.unwrap();
+        let err = UdpAssociation::open(&Proxy::new(addr))
+            .await
+            .expect_err("ASSOCIATE was refused");
+        let text = err.to_string();
+        assert!(text.contains("command not supported"), "{text}");
+        assert!(text.contains("0x07"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn udp_associate_without_a_proxy_is_reported() {
+        let err = UdpAssociation::open(&Proxy::default())
+            .await
+            .expect_err("no proxy configured");
+        assert!(matches!(err, SocksError::NotConfigured));
     }
 }
