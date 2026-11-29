@@ -607,9 +607,10 @@ impl ProcessResolver {
 ///
 /// Matching only on the port is enough for UDP: the row carries no remote endpoint
 /// (an unconnected socket has none), and `dwOwningPid` is always populated. A port
-/// with several rows (one per local address) is resolved to the first non-zero pid
-/// — a single process cannot hold the same port twice without `SO_REUSEADDR`, and
-/// if two processes do, either answer is a coin flip the kernel already made.
+/// with several rows (one per local address) is resolved by preferring the row whose
+/// local address matches exactly and only then falling back to a wildcard bind —
+/// `SO_REUSEADDR` lets two processes share a port on different addresses, and the
+/// row order is arbitrary.
 /// Whether a UDP destination should be handed to the SOCKS5 relay.
 ///
 /// Mirrors `should_redirect` in the eBPF program so both backends keep the same
@@ -686,21 +687,29 @@ fn query_udp_table(local: IpAddr, local_port: u16) -> Option<u32> {
             / std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
         let entries = (table.dwNumEntries as usize).min(available);
         let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), entries) };
+        // Two passes: an exact local address wins over a wildcard bind. With
+        // `SO_REUSEADDR` two processes can hold the same port — one on `0.0.0.0`, one
+        // on a specific interface — and the table's row order does not say which one
+        // owns *this* datagram, so a wildcard row found first would attribute the
+        // packet to the wrong process.
+        let mut wildcard = None;
         for row in rows {
             if (row.dwLocalPort & 0xFFFF) as u16 != local_port.to_be() {
                 continue;
             }
-            // A bound socket that has not sent anything yet reports `0.0.0.0` as its
-            // local address; anything else must match exactly, because the same port
-            // can be held on two different interfaces.
-            if row.dwLocalAddr != 0 && row.dwLocalAddr != want_local {
+            if row.dwOwningPid == 0 {
                 continue;
             }
-            if row.dwOwningPid != 0 {
+            if row.dwLocalAddr == want_local {
                 return Some(row.dwOwningPid);
             }
+            // A bound socket that has not sent anything yet reports `0.0.0.0` as its
+            // local address; anything else belongs to a different interface.
+            if row.dwLocalAddr == 0 && wildcard.is_none() {
+                wildcard = Some(row.dwOwningPid);
+            }
         }
-        return None;
+        return wildcard;
     }
     None
 }
@@ -1133,7 +1142,11 @@ struct WindowsUdpSink {
     replied: Arc<AtomicU64>,
     /// Interface numbers seen on the outbound datagrams of each client, so an
     /// inbound injection can name the interface the application actually uses.
-    interfaces: Mutex<HashMap<SocketAddr, [u8; 8]>>,
+    ///
+    /// Stamped with the time it was learned: a client that stops sending keeps its
+    /// source port for as long as its socket lives, and an entry pruned while it is
+    /// still receiving would make its replies un-injectable.
+    interfaces: Mutex<HashMap<SocketAddr, ([u8; 8], Instant)>>,
     /// Injections the driver refused, so a persistent failure is visible in the log
     /// instead of being counted as a successful reply.
     failed: AtomicU64,
@@ -1149,22 +1162,21 @@ impl WindowsUdpSink {
         }
     }
 
-    /// Forget interfaces once the table has grown large.
+    /// Forget interfaces that have not been refreshed for a whole flow lifetime.
     ///
-    /// A UDP client keeps its source port for the life of its socket and the relay's
-    /// flow table expires at the same idle timeout, so a coarse prune when the map is
-    /// big is sufficient; tracking a timestamp per entry would only add work to the
-    /// capture path.
+    /// Age-based rather than a size-triggered `clear()`: clearing a full table
+    /// dropped the interface of *every* live client at once, and each of them then
+    /// had its replies refused by the driver until it happened to send again. A UDP
+    /// client's source port lives as long as its socket, so the stamp is refreshed on
+    /// every outbound datagram and only genuinely dead sockets expire.
     fn sweep(&self) {
         let mut guard = self.interfaces.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= 1024 {
-            guard.clear();
-        }
+        guard.retain(|_, (_, at)| at.elapsed() < udp::FLOW_IDLE_TIMEOUT);
     }
 
     fn remember_interface(&self, client: SocketAddr, interface: [u8; 8]) {
         let mut guard = self.interfaces.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(client, interface);
+        guard.insert(client, (interface, Instant::now()));
     }
 }
 
@@ -1191,15 +1203,25 @@ impl udp::UdpSink for WindowsUdpSink {
         addr.set_checksums_valid(false, packet::PROTO_UDP);
         // Without the interface the send is refused outright; the value comes from
         // the datagram this client sent, which is the only place it is known.
-        if let Some(interface) = self
+        let interface = self
             .interfaces
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&client)
-            .copied()
-        {
-            addr.set_interface(interface);
-        }
+            .map(|(interface, _)| *interface);
+        let Some(interface) = interface else {
+            // Sending with a zeroed interface is guaranteed to fail; report it as
+            // the loss it is instead of pretending to have replied.
+            let failed = self.failed.fetch_add(1, Ordering::Relaxed) + 1;
+            if failed == 1 || failed.is_multiple_of(1000) {
+                log::warn!(
+                    "per-process proxy: no interface is known for {client} yet; \
+                     {failed} UDP replies dropped so far"
+                );
+            }
+            return;
+        };
+        addr.set_interface(interface);
         if self.divert.send(&datagram, datagram.len() as u32, &addr) {
             self.replied.fetch_add(1, Ordering::Relaxed);
         } else {

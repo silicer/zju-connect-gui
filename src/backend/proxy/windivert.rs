@@ -100,11 +100,16 @@ fn ensure_impl(scm: SC_HANDLE, app_dir: &Path) -> Result<(), String> {
 /// process loads, and the loader does not look inside `<app_dir>/windivert`. This
 /// is best effort: when the copy fails the loader still has `PATH` and the
 /// `windivert/` directory to fall back on (see `windows::load_module`).
+///
+/// An existing copy is replaced when it differs from the bundled one. Without
+/// that, an in-place upgrade keeps loading the previous package's DLL: the pair
+/// must match, because a newer `WinDivert.dll` refuses to talk to an older
+/// `WinDivert64.sys` and vice versa ("incompatible version loaded"). Replacing a
+/// DLL that is already loaded fails with a sharing violation, which is reported
+/// as "restart required" rather than silently ignored.
 #[cfg(target_os = "windows")]
 fn install_user_dll(app_dir: &Path) {
-    if app_dir.join(DLL_FILE_NAME).is_file() {
-        return;
-    }
+    let dest = app_dir.join(DLL_FILE_NAME);
     let Some(src) = bundled_dirs(app_dir)
         .into_iter()
         .map(|dir| dir.join(DLL_FILE_NAME))
@@ -112,8 +117,29 @@ fn install_user_dll(app_dir: &Path) {
     else {
         return;
     };
-    if let Err(e) = std::fs::copy(&src, app_dir.join(DLL_FILE_NAME)) {
-        log::warn!("failed to copy {} next to exe: {e}", DLL_FILE_NAME);
+    if let Ok(existing) = std::fs::read(&dest) {
+        // Byte comparison rather than a size or timestamp check: two WinDivert
+        // releases can share a size, and a false "same file" verdict is exactly the
+        // case that leaves a mismatched DLL/driver pair behind.
+        if std::fs::read(&src)
+            .map(|bundled| bundled == existing)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        log::info!(
+            "replacing {} with the bundled copy ({} -> {} bytes)",
+            DLL_FILE_NAME,
+            existing.len(),
+            std::fs::metadata(&src).map(|meta| meta.len()).unwrap_or(0)
+        );
+    }
+    if let Err(e) = std::fs::copy(&src, &dest) {
+        log::warn!(
+            "failed to copy {} next to exe: {e} (if it is currently loaded, restart the app to \
+             pick up the new version)",
+            DLL_FILE_NAME
+        );
     }
 }
 
@@ -147,13 +173,10 @@ fn install_driver(scm: SC_HANDLE, app_dir: &Path) -> Result<(), String> {
         )
     })?;
 
-    // 2) Copy WinDivert.dll next to our exe so the loader finds it there.
-    let dll_src = sys_src.with_file_name(DLL_FILE_NAME);
-    if dll_src.is_file() {
-        if let Err(e) = std::fs::copy(&dll_src, app_dir.join(DLL_FILE_NAME)) {
-            log::warn!("failed to copy {} next to exe: {e}", DLL_FILE_NAME);
-        }
-    }
+    // 2) Copy WinDivert.dll next to our exe so the loader finds it there. Shared
+    //    with the already-installed branch above, so an upgrade over an old package
+    //    replaces a stale DLL in both cases instead of leaving a mismatched pair.
+    install_user_dll(app_dir);
 
     // 3) Register the kernel service. binPath uses \SystemRoot so the path
     //    survives Windows on a non-C: drive.
@@ -282,7 +305,7 @@ pub fn remove_relay_firewall_rule() -> Result<(), String> {
 /// own executable would be launched with administrator rights the moment the user
 /// connects.
 #[cfg(target_os = "windows")]
-fn system_directory() -> Result<std::path::PathBuf, String> {
+pub(crate) fn system_directory() -> Result<std::path::PathBuf, String> {
     use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     let mut buffer = [0u16; 260];
     // SAFETY: the buffer is a valid mutable slice and the call only writes into it.

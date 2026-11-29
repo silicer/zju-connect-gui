@@ -94,6 +94,16 @@ const VPN_SLOT: u32 = 1;
 /// behind with nobody to consume it; without expiry the map would grow forever.
 const PORT_DST_TTL: Duration = Duration::from_secs(60);
 
+/// How long a recorded *datagram* destination may live.
+///
+/// Deliberately much longer than [`PORT_DST_TTL`]: a TCP record is single-use and
+/// only has to survive until the SYN reaches the relay, but a UDP record has to
+/// outlive the whole flow. [`udp::FLOW_IDLE_TIMEOUT`] is 300 s, so anything shorter
+/// would evict a live flow — and a `connect()`ed datagram socket fires no hook on
+/// its receive path, which would leave it permanently black-holed rather than merely
+/// unproxied. The margin above the idle timeout covers the sweep interval.
+const UDP_PORT_DST_TTL: Duration = Duration::from_secs(360);
+
 /// How long the UDP relay's receive thread waits before re-checking whether it
 /// should stop.
 ///
@@ -162,6 +172,18 @@ fn own_cgroup_path() -> Option<String> {
     None
 }
 
+/// uid/gid/home of the account that asked for the elevation.
+///
+/// Used by the cgroup resolution below, and by the EIP launcher: an elevated GUI must
+/// not start the user's browser as root — Chrome refuses outright (`Running as root
+/// without --no-sandbox is not supported`) and anything that does start would write
+/// the user's profile as root.
+pub(crate) struct ActingAccount {
+    pub uid: u32,
+    pub gid: u32,
+    pub home: Option<String>,
+}
+
 /// Best guess at the uid that asked for the elevation.
 ///
 /// The cgroup to attach to is the *invoking* user's slice, not root's: an elevated
@@ -170,6 +192,31 @@ fn own_cgroup_path() -> Option<String> {
 /// Every one of these tools exports the caller under a different name, and `doas`
 /// exports a user *name* rather than a uid, so that one needs a lookup.
 fn acting_uid() -> Option<u32> {
+    acting_account().map(|account| account.uid)
+}
+
+/// uid/gid/home of the invoking account, resolved through `/etc/passwd`.
+pub(crate) fn acting_account() -> Option<ActingAccount> {
+    let uid = invoking_uid()?;
+    let passwd = fs::read_to_string("/etc/passwd").ok()?;
+    passwd.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        fields.next()?; // account name
+        fields.next()?; // password placeholder
+        let uid_field: u32 = fields.next()?.trim().parse().ok()?;
+        let gid_field: u32 = fields.next()?.trim().parse().ok()?;
+        fields.next()?; // gecos
+        let home = fields.next()?.trim().to_string();
+        (uid_field == uid).then(|| ActingAccount {
+            uid,
+            gid: gid_field,
+            home: (!home.is_empty()).then_some(home),
+        })
+    })
+}
+
+/// uid exported by the tool that performed the elevation.
+fn invoking_uid() -> Option<u32> {
     for variable in ["PKEXEC_UID", "SUDO_UID"] {
         if let Some(uid) = std::env::var(variable)
             .ok()
@@ -719,8 +766,11 @@ impl PortResolver {
     /// `recvmsg4` only runs when the application passes a `msg_name` — i.e. when it
     /// uses `recvfrom`. A `connect()`ed socket reading with `recv()`/`read()` fires no
     /// hook at all, so without this the record ages out after
-    /// `PORT_DST_TTL` while the flow is still alive; userspace would then refuse
+    /// `UDP_PORT_DST_TTL` while the flow is still alive; userspace would then refuse
     /// every reply and the socket would silently time out.
+    ///
+    /// Called from both directions: the receive path restamps on the way out, and
+    /// [`RelaySocketSink::deliver`] does the same for a flow that is only receiving.
     ///
     /// The write is throttled: a datagram-per-write would contend on the map for
     /// every packet, while the TTL is measured in tens of seconds.
@@ -860,10 +910,14 @@ impl FlowResolver for PortResolver {
                     let _ = maps.cookie_dst.remove(&key);
                 }
                 // UDP records are never consumed on read, so the sweep is the only
-                // thing that removes them. A socket that keeps sending refreshes its
-                // timestamp every time the connect/sendmsg hook runs, so a live flow
-                // is not evicted; a closed one goes within `PORT_DST_TTL`.
-                let stale = stale_keys(&maps.udp_port_dst, now, ttl);
+                // thing that removes them. They use their own, much longer TTL: a
+                // `connect()`ed datagram socket fires no hook on the receive path, so
+                // a flow that is only receiving has nothing refreshing its timestamp,
+                // and evicting it would black-hole the socket rather than merely stop
+                // proxying it. A socket that keeps sending refreshes on every
+                // connect/sendmsg hook plus the userspace relay.
+                let udp_ttl = UDP_PORT_DST_TTL.as_nanos() as u64;
+                let stale = stale_keys(&maps.udp_port_dst, now, udp_ttl);
                 for key in stale {
                     let _ = maps.udp_port_dst.remove(&key);
                 }
@@ -955,6 +1009,7 @@ impl LinuxUdpRelay {
                 proxy,
                 Arc::new(RelaySocketSink {
                     socket: sink_socket,
+                    resolver: resolver.clone(),
                 }),
                 observer.clone(),
                 runtime,
@@ -1056,9 +1111,12 @@ impl LinuxUdpRelay {
         if !self.running.swap(false, Ordering::AcqRel) {
             return;
         }
-        // The receive thread is woken by its own 2 ms poll; joining it first means
-        // the socket is never read after the pump's flow tasks are cancelled.
-        if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        // The receive thread wakes from `recv_from`'s read timeout
+        // (`UDP_RELAY_POLL`, 250 ms) at the latest, so joining it here cannot
+        // deadlock. Joining first means the socket is never read after the pump's
+        // flow tasks are cancelled.
+        let thread = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(handle) = thread {
             let _ = handle.join();
         }
         self.pump.stop();
@@ -1074,10 +1132,16 @@ impl LinuxUdpRelay {
 /// server and the reply has to be injected).
 struct RelaySocketSink {
     socket: std::net::UdpSocket,
+    resolver: Arc<PortResolver>,
 }
 
 impl udp::UdpSink for RelaySocketSink {
     fn deliver(&self, client: SocketAddr, reply: udp::UdpReply) {
+        // Refresh the redirect record on the way back as well as on the way out.
+        // The forward path already restamps it, but a flow that is only *receiving*
+        // (a server pushing a stream, a keepalive answered by the peer) never sends a
+        // datagram and would otherwise age out and be black-holed mid-transfer.
+        let _ = self.resolver.refresh_udp_destination(client.port());
         // `client` is the flow key's client, i.e. the application's own address and
         // port — the pump passes it through unchanged, which is what makes a single
         // socket able to serve every flow.
@@ -1584,18 +1648,29 @@ impl LinuxInterceptor {
                 runtime,
             ) {
                 Ok(relay) => {
-                    let mut map: Array<MapData, u32> = ebpf
-                        .take_map("UDP_RELAY_PORT")
-                        .ok_or_else(|| {
-                            StartError::Platform("eBPF map UDP_RELAY_PORT is missing".into())
-                        })?
-                        .try_into()
-                        .map_err(|err| StartError::Platform(format!("UDP_RELAY_PORT: {err}")))?;
-                    // Publishing the port is the commit point: until it is set the
-                    // kernel keeps every datagram direct.
-                    map.set(0, u32::from(relay.port), 0).map_err(|err| {
-                        StartError::Platform(format!("cannot set UDP_RELAY_PORT: {err}"))
-                    })?;
+                    let published = (|| -> Result<(), StartError> {
+                        let mut map: Array<MapData, u32> = ebpf
+                            .take_map("UDP_RELAY_PORT")
+                            .ok_or_else(|| {
+                                StartError::Platform("eBPF map UDP_RELAY_PORT is missing".into())
+                            })?
+                            .try_into()
+                            .map_err(|err| {
+                                StartError::Platform(format!("UDP_RELAY_PORT: {err}"))
+                            })?;
+                        // Publishing the port is the commit point: until it is set the
+                        // kernel keeps every datagram direct.
+                        map.set(0, u32::from(relay.port), 0).map_err(|err| {
+                            StartError::Platform(format!("cannot set UDP_RELAY_PORT: {err}"))
+                        })
+                    })();
+                    if let Err(err) = published {
+                        // The thread and its socket would outlive a start-up that is
+                        // about to be refused (`PerProcProxy::drop` only stops what was
+                        // successfully constructed).
+                        relay.stop();
+                        return Err(err);
+                    }
                     observer.log(format!(
                         "per-process proxy: UDP relay listening on 127.0.0.1:{}",
                         relay.port
@@ -1671,6 +1746,15 @@ impl LinuxInterceptor {
             udp: Mutex::new(udp),
         });
 
+        // The VPN client was already running when the session started, so its pid is
+        // known here. Recording it in the kernel's hard-exclusion array before
+        // anything else can act on a process list keeps a `*` pattern from
+        // redirecting its tunnel connection — including an event the reader thread
+        // below might deliver for it.
+        if let Some(pid) = vpn_pid {
+            inner.assign_vpn_pid(pid);
+        }
+
         // A dedicated thread parks in `epoll` on the exec ring buffer. A tokio task
         // cannot be used here: creating the `AsyncFd` needs the object's fd, and the
         // thread must outlive nothing but the interceptor itself.
@@ -1688,13 +1772,6 @@ impl LinuxInterceptor {
                      will only be picked up by the periodic scan"
                 )),
             }
-        }
-
-        // The VPN client was already running when the session started, so its pid is
-        // known here. Recording it in the kernel's hard-exclusion array before the
-        // first scan keeps a `*` pattern from redirecting its tunnel connection.
-        if let Some(pid) = vpn_pid {
-            inner.assign_vpn_pid(pid);
         }
 
         // First scan before returning: a matching process that is already running

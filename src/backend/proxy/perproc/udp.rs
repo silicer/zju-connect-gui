@@ -53,6 +53,13 @@ pub const OUTBOX_CAPACITY: usize = 256;
 /// has no way to express without the `FRAG` field this client refuses to use.
 pub const MAX_DATAGRAM: usize = 65_507 - socks5::UDP_HEADER_MAX;
 
+/// How often a flow checks that its SOCKS5 control stream is still open.
+///
+/// Polled rather than awaited: reading the stream would consume protocol bytes if
+/// the proxy ever sent any, and this granularity is far below the idle timeout, so
+/// a closed association is noticed long before the flow would be swept.
+const ASSOCIATION_POLL: Duration = Duration::from_secs(5);
+
 /// Identity of one UDP flow.
 ///
 /// Keyed on the *original* destination as well as the client, so a socket that
@@ -375,7 +382,17 @@ async fn run_flow(
     ));
 
     let mut shutdown = pump.shutdown.subscribe();
-    let mut buffer = vec![0u8; MAX_DATAGRAM];
+    // The relay sends datagrams *framed*: SOCKS5 header plus payload. Sizing this to
+    // `MAX_DATAGRAM` alone would truncate — and therefore reject — a maximum-size
+    // payload, because `decode_datagram` sees a short buffer.
+    let mut buffer = vec![0u8; MAX_DATAGRAM + socks5::UDP_HEADER_MAX];
+    // One long-lived timer rather than one per datagram: rebuilding the future
+    // inside `select!` would call `is_alive()` (a `try_read` syscall on the control
+    // stream) for *every* packet and re-register the sleep in the timer wheel each
+    // time it fires, which is pure overhead at QUIC/VoIP packet rates.
+    let mut health = tokio::time::interval(ASSOCIATION_POLL);
+    health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    health.tick().await;
     loop {
         tokio::select! {
             // A stop wins over everything, so the task cannot outlive the
@@ -418,9 +435,11 @@ async fn run_flow(
             // The association lives exactly as long as its TCP control stream: once
             // the proxy closes it, every datagram would be dropped, so the flow has
             // to end and be reopened by the next one.
-            () = association_lost(&mut association) => {
-                pump.note_failure(&request, "the SOCKS5 association was closed".to_string());
-                break;
+            _ = health.tick() => {
+                if !association.is_alive() {
+                    pump.note_failure(&request, "the SOCKS5 association was closed".to_string());
+                    break;
+                }
             }
         }
     }
@@ -435,19 +454,6 @@ async fn run_flow(
 /// borrow local.
 async fn shutdown_stopped(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
     let _ = shutdown.wait_for(|stopped| *stopped).await;
-}
-
-/// Resolve when the association's control stream is closed by the proxy.
-///
-/// Polled rather than awaited: reading the stream would consume protocol bytes if
-/// the proxy ever sent any, and a 5 s granularity is far below the idle timeout.
-async fn association_lost(association: &mut UdpAssociation) {
-    loop {
-        if !association.is_alive() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_secs(5)).await;
-    }
 }
 
 /// Monotonic milliseconds since process start.

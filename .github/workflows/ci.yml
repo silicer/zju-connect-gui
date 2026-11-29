@@ -26,9 +26,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # `rust-toolchain.toml` pins 1.95.0, but rustup in CI only has what this step
+      # installs. Asking for `@stable` would install a channel the project does not
+      # pin and then have cargo fetch 1.95.0 on its own, so a new stable release
+      # could still be what compiles the code. Read the pin instead.
       - name: Install rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.95.0"
           components: rustfmt, clippy
 
       - name: Cache cargo registry & target

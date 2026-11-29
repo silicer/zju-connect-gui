@@ -246,7 +246,10 @@ off-the-shelf proxifiers:
 
 Limitations: needs administrator/root; on Windows it is IPv4-only (the
 attribution table and the relay are IPv4) and x86_64-only (WinDivert ships no
-ARM64 driver); on Linux it needs kernel ≥ 5.8 (cgroup `connect` hooks, `bpf_link`
+ARM64 driver); on Linux the UDP path is IPv4-only as well (there is no
+`sendmsg6`/`recvmsg6`/`getpeername6` pair, and a `sendmsg6`-only redirect cannot
+restore the reply's source address), while TCP covers both families; on Linux it
+needs kernel ≥ 5.8 (cgroup `connect` hooks, `bpf_link`
 and `BPF_MAP_TYPE_RINGBUF` for the process-startup wakeup), attach rights on a
 user-session cgroup, and a build that managed to compile the eBPF object. If the
 scheduler tracepoints cannot be attached (no tracefs, no `CAP_PERFMON`) the three

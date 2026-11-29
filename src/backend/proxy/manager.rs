@@ -200,6 +200,13 @@ struct State {
     ready_wait_gen: u64,
     retry_attempt: u32,
     retry_generation: u64,
+    /// Bumped only by [`ProxyManager::start`], i.e. once per user-requested
+    /// session. `retry_generation` cannot serve this purpose: an automatic
+    /// reconnect bumps it while the session continues, which made a start that
+    /// was in flight across a reconnect tear itself down *and* leave its handle
+    /// behind, so the new generation's `mark_ready` saw a "still starting"
+    /// handle and never started a proxy at all.
+    session_id: u64,
     child_pid: Option<u32>,
     stdin_tx: Option<mpsc::UnboundedSender<String>>,
     stop_tx: Option<oneshot::Sender<()>>,
@@ -211,6 +218,14 @@ struct State {
     /// Handle of the task that starts the per-process proxy, so a stop can
     /// abort a start that is still in flight.
     process_proxy_handle: Option<JoinHandle<()>>,
+    /// Last per-process proxy failure, if the current session wanted one and it
+    /// could not start.
+    ///
+    /// A failure used to be a single log line while the UI stayed green and
+    /// "connected", so traffic the user believed was proxied went out directly. The
+    /// value is surfaced through `/api/status` and cleared when a start succeeds or
+    /// the session ends.
+    process_proxy_error: Option<String>,
 }
 
 impl State {
@@ -229,6 +244,7 @@ impl State {
             ready_wait_gen: 0,
             retry_attempt: 0,
             retry_generation: 0,
+            session_id: 0,
             child_pid: None,
             stdin_tx: None,
             stop_tx: None,
@@ -237,6 +253,7 @@ impl State {
             readiness_handle: None,
             process_proxy: None,
             process_proxy_handle: None,
+            process_proxy_error: None,
         }
     }
 
@@ -263,6 +280,16 @@ impl State {
             handle.abort();
         }
         self.captcha_polling = false;
+    }
+
+    /// Record a per-process proxy failure for the UI, logging it at the same time.
+    ///
+    /// Kept on the state rather than only in the log because a session that is
+    /// connected but not proxying looks identical to a working one: the process list
+    /// matched nothing, the driver was missing, the eBPF attach was refused. The UI
+    /// turns this into a visible warning.
+    fn record_process_proxy_error(&mut self, reason: String) {
+        self.process_proxy_error = Some(reason);
     }
 }
 
@@ -426,6 +453,12 @@ impl ProxyManager {
             state.retry_attempt = 0;
             state.awaiting = None;
             state.cancel_captcha_poll();
+            // One per user-requested session; an automatic reconnect must not
+            // change it, or an in-flight proxy start would consider itself stale.
+            state.session_id = state.session_id.wrapping_add(1);
+            // A new session gets a fresh verdict: the previous session's failure must
+            // not keep warning about a proxy that has not been attempted yet.
+            state.process_proxy_error = None;
             state.retry_generation
         };
 
@@ -656,6 +689,7 @@ impl ProxyManager {
             retry_attempt: s.retry_attempt,
             awaiting: s.awaiting.clone(),
             child_pid: s.child_pid,
+            process_proxy_error: s.process_proxy_error.clone(),
         }
     }
 
@@ -682,6 +716,9 @@ pub struct StateSnapshot {
     pub retry_attempt: u32,
     pub awaiting: Option<String>,
     pub child_pid: Option<u32>,
+    /// Why the per-process proxy this session wanted is not running, if it failed.
+    /// `None` while it is running, was never wanted, or has not been attempted yet.
+    pub process_proxy_error: Option<String>,
 }
 
 fn binary_path_under(app_dir: &Path) -> PathBuf {
@@ -1008,6 +1045,25 @@ fn spawn_guard_violated(state: &State, generation: u64) -> bool {
     !state.session_active || generation != state.retry_generation || state.child_pid.is_some()
 }
 
+/// True when a finished proxy start must throw its proxy away: the session it was
+/// started for is over.
+///
+/// Deliberately keyed on `session_id`, not `retry_generation`: an automatic
+/// reconnect bumps the retry generation while the user's session continues, and the
+/// SOCKS address does not change, so such a start is still wanted.
+fn proxy_start_is_stale(state: &State, session_id: u64) -> bool {
+    !state.session_active || state.session_id != session_id
+}
+
+/// True when another start already installed a proxy for this session.
+///
+/// Overwriting it would drop a live interceptor without stopping it (WinDivert
+/// threads, BPF programs and the relay listener would survive) and leave two of
+/// them fighting over the same firewall rule and relay port.
+fn proxy_already_installed(state: &State) -> bool {
+    state.process_proxy.is_some()
+}
+
 fn schedule_delayed_eip_open(inner: Arc<Inner>, generation: u64) {
     let delay = clamp_eip_open_delay((inner.config.eip_auto_open_delay)());
     let options = {
@@ -1298,10 +1354,16 @@ fn stop_process_proxy(proxy: Option<PerProcProxy>, handle: Option<JoinHandle<()>
 /// stop/start cycle, which tears everything down in `stop()`.
 fn start_process_proxy(inner: Arc<Inner>, options: LaunchOptions) {
     let Some(socks_bind) = parse_socks_bind(&options.socks_bind) else {
-        inner.emit_log(format!(
-            "[perproc] cannot start: socks-bind {:?} is not a usable address",
+        let reason = format!(
+            "socks-bind {:?} is not a usable address",
             options.socks_bind
-        ));
+        );
+        inner.emit_log(format!("[perproc] cannot start: {reason}"));
+        inner
+            .state
+            .lock()
+            .expect("state mutex poisoned")
+            .record_process_proxy_error(reason);
         return;
     };
 
@@ -1335,7 +1397,14 @@ fn start_process_proxy(inner: Arc<Inner>, options: LaunchOptions) {
     if starting || !state.session_active {
         return;
     }
-    let generation = state.retry_generation;
+    // Only the *session* matters here, not the retry generation. An automatic
+    // reconnect bumps `retry_generation` while the user's session continues: the
+    // SOCKS address does not change, so a start that was in flight when the client
+    // was replaced must still install its proxy. Comparing `retry_generation`
+    // instead made such a start discard itself and clear its own handle, so the
+    // reconnected generation saw "no proxy, no handle" and, because `mark_ready` only
+    // fires once per generation, silently ran without a per-process proxy.
+    let session_id = state.session_id;
     // The VPN client's pid is registered right here, under the same lock, because it
     // is the only process that must never be proxied: it is the SOCKS server this
     // proxy forwards to, and it also dials the gateway directly to build the tunnel.
@@ -1353,10 +1422,10 @@ fn start_process_proxy(inner: Arc<Inner>, options: LaunchOptions) {
         .await;
 
         let mut state = inner_for_task.state.lock().expect("state mutex poisoned");
-        // A concurrent stop() (or a newer start) may have ended the session while
-        // we were setting up; install nothing into a dead session and tear the
-        // fresh proxy down again instead of leaking its listener.
-        if !state.session_active || state.retry_generation != generation {
+        // A concurrent stop() or a newer start() ended this session while we were
+        // setting up; install nothing into a dead session and tear the fresh proxy
+        // down again instead of leaking its listener.
+        if proxy_start_is_stale(&state, session_id) {
             drop(state);
             if let Ok(proxy) = result {
                 stop_proxy_blocking(proxy);
@@ -1364,7 +1433,24 @@ fn start_process_proxy(inner: Arc<Inner>, options: LaunchOptions) {
             // The session that owns the handle slot is gone; clearing only our own
             // slot keeps a newer session's handle intact.
             let mut state = inner_for_task.state.lock().expect("state mutex poisoned");
-            if state.retry_generation == generation {
+            if state.session_id == session_id {
+                state.process_proxy_handle = None;
+            }
+            return;
+        }
+
+        // A reconnect may have happened meanwhile (new client pid, same session), and
+        // a second start may have been spawned for it. Never overwrite a proxy that is
+        // already installed: ours would be dropped without its interceptor being
+        // stopped first, and two of them would fight over the same BOOT firewall rule
+        // and relay port.
+        if proxy_already_installed(&state) {
+            drop(state);
+            if let Ok(proxy) = result {
+                stop_proxy_blocking(proxy);
+            }
+            let mut state = inner_for_task.state.lock().expect("state mutex poisoned");
+            if state.session_id == session_id {
                 state.process_proxy_handle = None;
             }
             return;
@@ -1383,9 +1469,12 @@ fn start_process_proxy(inner: Arc<Inner>, options: LaunchOptions) {
                 // trusting the pid captured before the spawn.
                 proxy.set_vpn_pid(state.child_pid);
                 state.process_proxy = Some(proxy);
+                // A later success clears the warning a previous attempt left behind.
+                state.process_proxy_error = None;
             }
             Err(err) => {
                 inner_for_task.emit_log(format!("[perproc] failed to start: {err}"));
+                state.record_process_proxy_error(err.to_string());
             }
         }
         state.process_proxy_handle = None;
@@ -1523,7 +1612,42 @@ mod tests {
         let mut state = State::new();
         state.session_active = true;
         state.retry_generation = generation;
+        state.session_id = generation;
         state
+    }
+
+    #[test]
+    fn proxy_start_survives_an_automatic_reconnect() {
+        // A reconnect bumps `retry_generation` but the user's session continues, and
+        // the SOCKS address does not change — so a start that was in flight must still
+        // install its proxy. Comparing the retry generation instead discarded it, and
+        // because `mark_ready` fires once per generation the reconnected session then
+        // ran without any per-process proxy while looking connected.
+        let mut state = state_with_session(1);
+        let session_id = state.session_id;
+        state.retry_generation = 2;
+        assert!(!proxy_start_is_stale(&state, session_id));
+    }
+
+    #[test]
+    fn proxy_start_is_discarded_after_stop_or_restart() {
+        let mut state = state_with_session(1);
+        let session_id = state.session_id;
+        state.session_id = 2;
+        assert!(proxy_start_is_stale(&state, session_id));
+
+        let mut state = state_with_session(1);
+        let session_id = state.session_id;
+        state.session_active = false;
+        assert!(proxy_start_is_stale(&state, session_id));
+    }
+
+    #[test]
+    fn a_second_start_never_overwrites_an_installed_proxy() {
+        // `process_proxy` is `Option<PerProcProxy>`, which owns live OS resources;
+        // replacing it would drop the interceptor without stopping it. The guard is
+        // the cheap half of that check that can be tested without a real proxy.
+        assert!(!proxy_already_installed(&State::new()));
     }
 
     #[test]

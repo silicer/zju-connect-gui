@@ -279,8 +279,13 @@ mod win {
             {
                 return;
             }
-            let command = open_subkey(client, "shell\\open\\command")
-                .and_then(|k| read_sz(k, PCWSTR::null()));
+            let command = open_subkey(client, "shell\\open\\command").and_then(|k| {
+                let value = read_sz(k, PCWSTR::null());
+                // The subkey is a real handle; leaking one per browser entry on
+                // every refresh is a slow leak in a long-running GUI.
+                let _ = RegCloseKey(k);
+                value
+            });
             let _ = RegCloseKey(client);
 
             let Some(command) = command else { return };
@@ -316,24 +321,26 @@ mod win {
             if ty != REG_SZ || size == 0 || size > 8192 {
                 return None;
             }
-            let mut buf = vec![0u8; size as usize];
+            // A `Vec<u16>` rather than a byte buffer: `RegQueryValueExW` writes
+            // UTF-16 code units, and a `Vec<u8>` is only 1-byte aligned, so casting
+            // its pointer to `*const u16` would be undefined behaviour even though it
+            // happens to work on x86. `size` is a byte count.
+            let mut buf = vec![0u16; size as usize / 2];
             let mut got = size;
             if RegQueryValueExW(
                 key,
                 value_name,
                 None,
                 None,
-                Some(buf.as_mut_ptr()),
+                Some(buf.as_mut_ptr().cast::<u8>()),
                 Some(&mut got),
             ) != ERROR_SUCCESS
             {
                 return None;
             }
-            let units = &buf[..got.min(size) as usize];
-            let pairs: &[u16] =
-                std::slice::from_raw_parts(units.as_ptr().cast::<u16>(), units.len() / 2);
+            let units = &buf[..(got.min(size) as usize / 2).min(buf.len())];
             Some(
-                String::from_utf16_lossy(pairs)
+                String::from_utf16_lossy(units)
                     .trim_end_matches('\0')
                     .to_string(),
             )
@@ -358,36 +365,53 @@ mod win {
         let pf86 =
             std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into());
         let local = std::env::var("LocalAppData").unwrap_or_default();
-        let combos: Vec<(String, String)> = vec![
-            (pf.clone(), r"Google\Chrome\Application\chrome.exe".into()),
-            (pf86.clone(), r"Google\Chrome\Application\chrome.exe".into()),
+        // An empty base would make every `join` below a *relative* path, which
+        // `is_file()` then resolves against the working directory — so skip those
+        // combinations instead of probing nonsense.
+        let local_base = if local.is_empty() { None } else { Some(local) };
+        let combos: Vec<(Option<String>, String)> = vec![
             (
-                local.clone(),
+                Some(pf.clone()),
                 r"Google\Chrome\Application\chrome.exe".into(),
             ),
             (
-                pf86.clone(),
+                Some(pf86.clone()),
+                r"Google\Chrome\Application\chrome.exe".into(),
+            ),
+            (
+                local_base.clone(),
+                r"Google\Chrome\Application\chrome.exe".into(),
+            ),
+            (
+                Some(pf86.clone()),
                 r"Microsoft\Edge\Application\msedge.exe".into(),
             ),
-            (pf.clone(), r"Microsoft\Edge\Application\msedge.exe".into()),
-            (pf.clone(), r"Mozilla Firefox\firefox.exe".into()),
-            (pf86.clone(), r"Mozilla Firefox\firefox.exe".into()),
-            (local.clone(), r"Mozilla Firefox\firefox.exe".into()),
             (
-                pf.clone(),
+                Some(pf.clone()),
+                r"Microsoft\Edge\Application\msedge.exe".into(),
+            ),
+            (Some(pf.clone()), r"Mozilla Firefox\firefox.exe".into()),
+            (Some(pf86.clone()), r"Mozilla Firefox\firefox.exe".into()),
+            (local_base.clone(), r"Mozilla Firefox\firefox.exe".into()),
+            (
+                Some(pf.clone()),
                 r"BraveSoftware\Brave-Browser\Application\brave.exe".into(),
             ),
             (
-                local.clone(),
+                local_base.clone(),
                 r"BraveSoftware\Brave-Browser\Application\brave.exe".into(),
             ),
-            (pf.clone(), r"Vivaldi\Application\vivaldi.exe".into()),
-            (local.clone(), r"Vivaldi\Application\vivaldi.exe".into()),
-            (pf86.clone(), r"Opera\opera.exe".into()),
-            (local.clone(), r"Programs\Opera\opera.exe".into()),
-            (pf.clone(), r"Chromium\Application\chrome.exe".into()),
+            (Some(pf.clone()), r"Vivaldi\Application\vivaldi.exe".into()),
+            (
+                local_base.clone(),
+                r"Vivaldi\Application\vivaldi.exe".into(),
+            ),
+            (Some(pf86.clone()), r"Opera\opera.exe".into()),
+            (local_base, r"Programs\Opera\opera.exe".into()),
+            (Some(pf.clone()), r"Chromium\Application\chrome.exe".into()),
         ];
-        for (base, rel) in combos {
+        for (base, rel) in combos.into_iter() {
+            let Some(base) = base else { continue };
             push_browser(out, seen, PathBuf::from(base).join(rel));
         }
     }
@@ -564,6 +588,7 @@ pub fn pick_browser_file_dialog() -> Result<Option<String>, String> {
 
 #[cfg(target_os = "windows")]
 fn windows_picker() -> Result<Option<String>, String> {
+    use std::os::windows::process::CommandExt;
     // WinForms OpenFileDialog via PowerShell: present on every supported
     // Windows install, no extra dependencies. UTF-8 console output keeps
     // non-ASCII install paths intact.
@@ -576,8 +601,25 @@ fn windows_picker() -> Result<Option<String>, String> {
         "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK)",
         "{ [Console]::Out.Write($d.FileName) }"
     );
-    let output = std::process::Command::new("powershell")
+    // Absolute path for the same reason `windivert.rs` resolves `netsh.exe` that way:
+    // `CreateProcess` searches the current directory first and this GUI runs
+    // elevated from a user-writable folder. `CREATE_NO_WINDOW` because this child is
+    // throwaway — the AGENTS.md rule about keeping the console handle applies to
+    // children this app has to signal, not to a dialog helper.
+    let powershell = crate::backend::proxy::windivert::system_directory()?
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    // Same value as `windivert::run_netsh`: a throwaway console helper we never
+    // signal, so hiding its window is right.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut command = std::process::Command::new(&powershell);
+    command
         .args(["-NoProfile", "-STA", "-NonInteractive", "-Command", script])
+        // SAFETY: `creation_flags` only sets a `CreateProcess` flag word; no pointer
+        // or lifetime is involved.
+        .creation_flags(CREATE_NO_WINDOW);
+    let output = command
         .output()
         .map_err(|e| format!("无法启动 PowerShell 文件对话框: {e}"))?;
     let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -607,55 +649,23 @@ fn macos_picker() -> Result<Option<String>, String> {
 fn linux_picker() -> Result<Option<String>, String> {
     const TITLE: &str = "选择浏览器可执行文件";
 
-    // zenity (GNOME et al.)
-    let outcome = PickerOutcome::from_output(
-        std::process::Command::new("zenity")
-            .args(["--file-selection", "--title", TITLE])
-            .output(),
-    );
-    if let PickerOutcome::Selected(path) = outcome {
-        return Ok(Some(path));
+    // Each helper is tried in turn, but only when the previous one is *missing*.
+    // A cancelled dialog must end the search: a desktop with zenity and kdialog
+    // installed would otherwise pop a second (and third) dialog after the user
+    // already dismissed the first.
+    let helpers: [(&str, &[&str]); 3] = [
+        ("zenity", &["--file-selection", "--title", TITLE]),
+        ("kdialog", &["--getopenfilename", ".", "--title", TITLE]),
+        ("yad", &["--file", "--title", TITLE]),
+    ];
+    for (tool, args) in helpers {
+        match PickerOutcome::from_output(std::process::Command::new(tool).args(args).output()) {
+            PickerOutcome::Selected(path) => return Ok(Some(path)),
+            PickerOutcome::Cancelled => return Ok(None),
+            PickerOutcome::Missing => continue,
+        }
     }
-    // kdialog (KDE)
-    let outcome = PickerOutcome::from_output(
-        std::process::Command::new("kdialog")
-            .args(["--getopenfilename", ".", "--title", TITLE])
-            .output(),
-    );
-    if let PickerOutcome::Selected(path) = outcome {
-        return Ok(Some(path));
-    }
-    // yad (lightweight GTK fork of zenity)
-    let outcome = PickerOutcome::from_output(
-        std::process::Command::new("yad")
-            .args(["--file", "--title", TITLE])
-            .output(),
-    );
-    if let PickerOutcome::Selected(path) = outcome {
-        return Ok(Some(path));
-    }
-
-    let missing = ["zenity", "kdialog", "yad"]
-        .iter()
-        .all(|tool| which_missing(tool));
-    if missing {
-        Err(
-            "未找到可用的文件选择工具（zenity/kdialog/yad），请改用下方检测列表或手动填写路径"
-                .into(),
-        )
-    } else {
-        Ok(None) // a helper existed but the user cancelled
-    }
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn which_missing(tool: &str) -> bool {
-    std::process::Command::new(tool)
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_err()
+    Err("未找到可用的文件选择工具（zenity/kdialog/yad），请改用下方检测列表或手动填写路径".into())
 }
 
 #[cfg(test)]

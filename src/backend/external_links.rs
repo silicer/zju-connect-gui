@@ -34,6 +34,13 @@ const NEW_WINDOW_FLAGS: &[&str] = &["--new-window", "-new-window", "--new-tab", 
 pub enum OpenEipError {
     #[error("failed to spawn browser process: {0}")]
     Spawn(std::io::Error),
+    /// A configured browser path that does not exist. Reported instead of a spawn
+    /// error so the user can tell a typo from a missing browser.
+    #[error("the configured browser does not exist: {0}")]
+    MissingProgram(String),
+    /// The browser could not be started at the user's own integrity level.
+    #[error("refusing to start {0} with administrator rights: {1}")]
+    UnelevatedFailed(String, String),
 }
 
 /// Open the EIP portal in the configured browser, or pass it to the OS default
@@ -41,10 +48,14 @@ pub enum OpenEipError {
 pub fn open_eip(options: &LaunchOptions) -> Result<(), OpenEipError> {
     let program = options.eip_browser_program.trim();
     if program.is_empty() {
-        return default_open_command()
-            .spawn()
-            .map(|_| ())
-            .map_err(OpenEipError::Spawn);
+        let (default_program, argv) = default_open_argv();
+        // Not user-controlled, so an elevated fallback is acceptable: better than a
+        // dead button on a machine where the shell token cannot be duplicated.
+        return spawn_program(default_program, &argv, false);
+    }
+    // Reject a path that is not a regular file before anything is executed.
+    if !std::path::Path::new(program).is_file() {
+        return Err(OpenEipError::MissingProgram(program.to_string()));
     }
     // Unknown binaries fall back to Chrome-family flags.
     let kind = classify_browser(program).unwrap_or(BrowserKind::Chrome);
@@ -65,33 +76,135 @@ fn ensure_new_window_flag(args: &mut Vec<String>, kind: BrowserKind) {
 }
 
 fn spawn_browser(program: &str, args: &[String]) -> Result<(), OpenEipError> {
-    Command::new(program)
-        .args(args)
-        .arg(EIP_URL)
-        .spawn()
-        .map(|_| ())
-        .map_err(OpenEipError::Spawn)
+    let mut argv: Vec<String> = args.to_vec();
+    argv.push(EIP_URL.to_string());
+    spawn_program(program, &argv, true)
 }
 
-#[cfg(target_os = "windows")]
-fn default_open_command() -> Command {
-    let mut cmd = Command::new("rundll32");
-    cmd.arg("url.dll,FileProtocolHandler").arg(EIP_URL);
-    cmd
+/// Launch `program` with `argv`, dropping privileges when the GUI is elevated.
+///
+/// TUN mode and the per-process proxy both need root (or Administrator), and the
+/// browser has no business inheriting that:
+///
+/// * on Unix, Chrome/Chromium/Edge **refuse to start** as root
+///   (`Running as root without --no-sandbox is not supported`), and a browser that
+///   does start writes its profile as root — a mess the user inherits afterwards;
+/// * on Windows the browser would get a High-integrity token, widening the attack
+///   surface and breaking drag-and-drop / IPC against the user's normal instance.
+///
+/// `strict` decides what happens when dropping privileges is impossible. A
+/// **user-configured** program must then be refused rather than executed: running an
+/// arbitrary path with Administrator rights is exactly the privilege-escalation
+/// shape a review flagged. The built-in default handler (`rundll32` / `open` /
+/// `xdg-open`) is not user-controlled, so it may fall back to an elevated launch
+/// instead of leaving the button dead.
+fn spawn_program(program: &str, argv: &[String], strict: bool) -> Result<(), OpenEipError> {
+    #[cfg(target_os = "windows")]
+    {
+        if crate::backend::platform::is_process_elevated() {
+            match crate::backend::platform::spawn_unelevated(program, argv) {
+                Ok(()) => return Ok(()),
+                Err(err) if strict => {
+                    return Err(OpenEipError::UnelevatedFailed(program.to_string(), err));
+                }
+                Err(err) => log::warn!(
+                    "could not drop privileges for the browser ({err}); opening it elevated"
+                ),
+            }
+        }
+        let mut command = Command::new(program);
+        command.args(argv);
+        spawn_and_reap(command)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = strict;
+        let mut command = Command::new(program);
+        command.args(argv);
+        deescalate(&mut command);
+        spawn_and_reap(command)
+    }
+}
+
+/// Spawn `command` and reap the child in the background.
+///
+/// Discarding the `Child` leaves a zombie on Unix: `xdg-open`, `open` and any
+/// launcher that hands the URL to an already-running browser all exit within
+/// milliseconds, and each EIP open would leave a `<defunct>` entry behind for the
+/// lifetime of the GUI. A one-shot thread per launch is the cheapest correct
+/// answer — this happens a handful of times per session, not per packet.
+fn spawn_and_reap(mut command: Command) -> Result<(), OpenEipError> {
+    let child = command.spawn().map_err(OpenEipError::Spawn)?;
+    std::thread::Builder::new()
+        .name("eip-launcher-reaper".to_string())
+        // If the thread cannot be spawned the child is dropped without a wait,
+        // which is exactly the old behaviour — not worth failing the open over.
+        .spawn(move || {
+            let mut child = child;
+            let _ = child.wait();
+        })
+        .ok();
+    Ok(())
+}
+
+/// Drop privileges for the browser when the GUI itself is running elevated.
+///
+/// Unix half of the explanation lives on [`spawn_program`]; Windows cannot drop
+/// privileges through `Command`, so it gets its own path there.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn deescalate(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    // Root's own environment has no user session to hand to the browser: no
+    // `XDG_RUNTIME_DIR`, and `DISPLAY`/`WAYLAND_DISPLAY` belong to the invoked user.
+    let Some(account) = super::proxy::perproc::linux::acting_account() else {
+        return;
+    };
+    if account.uid == 0 {
+        return;
+    }
+    command.uid(account.uid);
+    command.gid(account.gid);
+    if let Some(home) = account.home {
+        command.env("HOME", &home);
+        let runtime_dir = format!("/run/user/{}", account.uid);
+        if std::path::Path::new(&runtime_dir).is_dir() {
+            command.env("XDG_RUNTIME_DIR", runtime_dir);
+        }
+    }
+    log::debug!("opening the EIP portal as uid {}", account.uid);
 }
 
 #[cfg(target_os = "macos")]
-fn default_open_command() -> Command {
-    let mut cmd = Command::new("open");
-    cmd.arg(EIP_URL);
-    cmd
+fn deescalate(_command: &mut Command) {
+    // This app never runs elevated on macOS (no TUN mode, no per-process proxy), and
+    // `open` already hands the URL to the user's own session.
+}
+
+/// The OS default URL handler, as (program, argv).
+///
+/// Returned as a pair rather than a `Command` because the Windows de-elevation path
+/// re-launches through `CreateProcessWithTokenW`, which takes a program and an
+/// explicit command line instead of a `Command`.
+#[cfg(target_os = "windows")]
+fn default_open_argv() -> (&'static str, Vec<String>) {
+    (
+        "rundll32",
+        vec![
+            "url.dll,FileProtocolHandler".to_string(),
+            EIP_URL.to_string(),
+        ],
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn default_open_argv() -> (&'static str, Vec<String>) {
+    ("open", vec![EIP_URL.to_string()])
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn default_open_command() -> Command {
-    let mut cmd = Command::new("xdg-open");
-    cmd.arg(EIP_URL);
-    cmd
+fn default_open_argv() -> (&'static str, Vec<String>) {
+    ("xdg-open", vec![EIP_URL.to_string()])
 }
 
 #[cfg(test)]

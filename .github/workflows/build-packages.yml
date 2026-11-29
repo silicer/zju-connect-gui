@@ -137,14 +137,21 @@ jobs:
         env:
           ASSET: ${{ matrix.core }}
           GH_TOKEN: ${{ github.token }}
+          # Optional pin (repository variable ZJU_CONNECT_TAG). Without it the newest
+          # release is packaged, so re-running the same commit can ship a different
+          # core binary; set it once a release is known to work.
+          PIN: ${{ vars.ZJU_CONNECT_TAG }}
         run: |
           # The GUI launches `<app_dir>/bin/zju-connect`, so ship the core next to
           # it, ready to run. Resolve the tag first (authenticated, so no API rate
           # limit) and download *by tag* rather than via `latest/download`, so the
           # version reported in the log is the one actually packaged.
-          tag=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-            https://api.github.com/repos/Mythologyli/zju-connect/releases/latest \
-            | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+          tag="$PIN"
+          if [ -z "$tag" ]; then
+            tag=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+              https://api.github.com/repos/Mythologyli/zju-connect/releases/latest \
+              | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+          fi
           test -n "$tag" || { echo "::error::cannot resolve the zju-connect release tag"; exit 1; }
           echo "zju-connect core: $tag ($ASSET)"
           curl -fsSL -o core.zip \
@@ -260,6 +267,10 @@ jobs:
         env:
           ASSET: ${{ matrix.core }}
           GH_TOKEN: ${{ github.token }}
+          # Optional pin (repository variable ZJU_CONNECT_TAG). Without it the newest
+          # release is packaged, so re-running the same commit can ship a different
+          # core binary; set it once a release is known to work.
+          PIN: ${{ vars.ZJU_CONNECT_TAG }}
         run: |
           # The GUI launches `<app_dir>\bin\zju-connect.exe`, so ship the core
           # next to it, ready to run. Resolve the tag first (authenticated, so no
@@ -267,7 +278,10 @@ jobs:
           # `latest/download`, so the version reported in the log is the one
           # actually packaged.
           $headers = @{ Authorization = "Bearer $env:GH_TOKEN" }
-          $tag = (Invoke-RestMethod -Uri 'https://api.github.com/repos/Mythologyli/zju-connect/releases/latest' -Headers $headers).tag_name
+          $tag = $env:PIN
+          if (-not $tag) {
+            $tag = (Invoke-RestMethod -Uri 'https://api.github.com/repos/Mythologyli/zju-connect/releases/latest' -Headers $headers).tag_name
+          }
           if (-not $tag) { Write-Error 'cannot resolve the zju-connect release tag'; exit 1 }
           Write-Host "zju-connect core: $tag ($env:ASSET)"
           Invoke-WebRequest -Uri "https://github.com/Mythologyli/zju-connect/releases/download/$tag/$env:ASSET" -OutFile core.zip
@@ -329,14 +343,21 @@ jobs:
         env:
           ASSET: zju-connect-darwin-arm64.zip
           GH_TOKEN: ${{ github.token }}
+          # Optional pin (repository variable ZJU_CONNECT_TAG). Without it the newest
+          # release is packaged, so re-running the same commit can ship a different
+          # core binary; set it once a release is known to work.
+          PIN: ${{ vars.ZJU_CONNECT_TAG }}
         run: |
           # The GUI launches `<app_dir>/bin/zju-connect`, so ship the core next to
           # it, ready to run. Resolve the tag first (authenticated, so no API rate
           # limit) and download *by tag* rather than via `latest/download`, so the
           # version reported in the log is the one actually packaged.
-          tag=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-            https://api.github.com/repos/Mythologyli/zju-connect/releases/latest \
-            | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+          tag="$PIN"
+          if [ -z "$tag" ]; then
+            tag=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+              https://api.github.com/repos/Mythologyli/zju-connect/releases/latest \
+              | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+          fi
           test -n "$tag" || { echo "::error::cannot resolve the zju-connect release tag"; exit 1; }
           echo "zju-connect core: $tag ($ASSET)"
           curl -fsSL -o core.zip \

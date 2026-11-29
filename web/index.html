@@ -71,10 +71,19 @@
     </div>
   </div>
 
+  <!-- A connected session that is not actually proxying looks identical to a
+       working one, so a per-process proxy failure gets its own banner instead of
+       a single line buried in the log. -->
+  <div x-show="processProxyError && status.running"
+    style="margin-bottom:0.5rem;padding:0.5rem 0.75rem;border-radius:6px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.4);font-size:0.85rem">
+    <strong>进程代理未启动</strong>：<span x-text="processProxyError"></span>
+    <span style="color:var(--pico-muted-color)">（当前为直连，指定进程的流量不会经由 VPN）</span>
+  </div>
+
   <!-- Tab bar -->
   <div role="tablist">
     <button role="tab" :aria-selected="tab==='settings'" @click="tab='settings'">设置</button>
-    <button role="tab" :aria-selected="tab==='logs'" @click="tab='logs'">日志</button>
+    <button role="tab" :aria-selected="tab==='logs'" @click="showLogs()">日志</button>
   </div>
 
   <!-- Settings tab -->
@@ -100,7 +109,7 @@
       </label>
     </div>
     <label>
-      <input type="checkbox" x-model="proxyOnly">
+      <input type="checkbox" x-model="proxyOnly" @change="persistSettings()">
       仅代理（不启用全局 VPN）
     </label>
     <div x-show="!isMacOS && processProxySupported && proxyOnly" style="margin-left:1.5rem;margin-bottom:1rem;padding-left:0.5rem;border-left:2px solid var(--pico-muted-border-color)">
@@ -108,14 +117,14 @@
         <!-- Turning the switch off must not wipe the list: `proxybridgeEnabled`
              already gates the feature, and users who toggle it temporarily (to
              compare with a direct connection) would lose a hand-edited list. -->
-        <input type="checkbox" x-model="settings.proxybridgeEnabled" @change="if ($event.target.checked) ensureDefaultProcessProxyProcesses()">
+        <input type="checkbox" x-model="settings.proxybridgeEnabled" @change="if ($event.target.checked) ensureDefaultProcessProxyProcesses(); persistSettings()">
         启用进程代理（仅代理指定进程）
       </label>
       <div x-show="proxyOnly && settings.proxybridgeEnabled" style="margin-left:1rem;margin-top:0.5rem">
         <label style="font-size:0.85rem;color:var(--pico-muted-color)">
           代理进程列表（每行一个进程名，支持通配符 *）：
           <textarea x-model="processProxyProcessesText"
-            @input="settings.proxybridgeProcesses = parseLines($event.target.value)"
+            @input="settings.proxybridgeProcesses = parseLines($event.target.value); schedulePersist()"
             rows="4"
             placeholder="chrome.exe&#10;firefox.exe&#10;steam*.exe"
             style="font-family:monospace;font-size:0.8rem"></textarea>
@@ -139,20 +148,26 @@
       💡 当前平台不支持进程代理（Windows 仅提供 x86_64 版本，macOS 无可用拦截机制）
     </p>
     <label>
-      <input type="checkbox" x-model="settings.debugDump">
+      <input type="checkbox" x-model="settings.debugDump" @change="persistSettings()">
       调试转储
     </label>
 
     <!-- EIP 打开设置 -->
     <div style="margin-top:0.8rem;padding-top:0.6rem;border-top:1px solid var(--pico-muted-border-color)">
       <label style="margin-bottom:0.3rem">
-        <input type="checkbox" x-model="settings.eipAutoOpen">
+        <input type="checkbox" x-model="settings.eipAutoOpen"
+          @change="persistSettings()">
         首次连接成功后自动打开 EIP（本次运行仅一次，断开重连不再打开）
       </label>
       <label style="font-size:0.85rem;color:var(--pico-muted-color)">
         EIP 浏览器（留空使用系统默认浏览器）
         <div style="display:flex;gap:0.4rem">
-          <select x-model="eipBrowserChoice" style="flex:1;min-width:0;font-size:0.85rem">
+          <!-- x-effect re-aligns the select after x-for rebuilds the options: the
+               detected list arrives asynchronously, so a program loaded from
+               settings has no matching <option> when the element initialises and
+               the display falls back to the first entry while the model is right. -->
+          <select x-model="eipBrowserChoice" x-effect="syncSelect($el, eipBrowserChoice)"
+            style="flex:1;min-width:0;font-size:0.85rem">
             <option value="">系统默认浏览器</option>
             <template x-for="b in eipBrowserChoices" :key="b.value">
               <option :value="b.value" x-text="b.label"></option>
@@ -171,7 +186,7 @@
         <label>
           浏览器参数（每行一个，追加在 EIP 地址之前）
           <textarea x-model="eipBrowserArgsText"
-            @input="settings.eipBrowserArgs = parseLines($event.target.value)"
+            @input="settings.eipBrowserArgs = parseLines($event.target.value); schedulePersist()"
             rows="3" placeholder="--kiosk&#10;--new-window"></textarea>
         </label>
       </details>
@@ -304,6 +319,7 @@ document.addEventListener('alpine:init', () => {
     tab: 'settings',
     status: { running: false, ready: false, state: 'stopped' },
     statusMessage: '',
+    processProxyError: '',
     starting: false,
     stopping: false,
     sseErrors: 0,
@@ -311,6 +327,10 @@ document.addEventListener('alpine:init', () => {
     _logSeq: 0,
     _pendingLogs: [],
     _logFlushTimer: null,
+    _persistTimer: null,
+    _sseStopped: false,
+    _sseAuthChecked: false,
+    _authFailed: false,
     os: guessedPlatform,
     processProxySupported: guessedPlatform !== 'macos',
     defaultProcessProxyProcesses: fallbackProcessProxyProcesses,
@@ -482,12 +502,38 @@ document.addEventListener('alpine:init', () => {
       });
       es.onopen = () => { this.sseErrors = 0; this.refreshStatus(); };
       es.onerror = () => {
+        // A 403 from a stale token makes EventSource retry forever, and the retry
+        // storm used to overwrite whatever the page was saying with "connection
+        // lost". Probe the API once: if that is rejected too, the token is dead and
+        // there is nothing to wait for — close the stream and say so.
+        if (TOKEN && !this._sseAuthChecked) {
+          this._sseAuthChecked = true;
+          this.probeAuth(es);
+          return;
+        }
         this.sseErrors = (this.sseErrors || 0) + 1;
-        if (this.sseErrors >= 5) {
+        if (this.sseErrors >= 5 && !this._authFailed) {
           this.statusMessage = '与后台连接已断开，请刷新页面';
           this.starting = false; this.stopping = false;
         }
       };
+    },
+
+    /// Decide whether a failing SSE stream is due to an expired token.
+    async probeAuth(es) {
+      try {
+        const r = await apiFetch('/api/status');
+        if (!r.ok) throw new Error('status ' + r.status);
+        // The API answered, so the token is fine and the stream will reconnect.
+        this._sseAuthChecked = false;
+      } catch (e) {
+        if (!e.authFailed) { this._sseAuthChecked = false; return; }
+        this._authFailed = true;
+        this._sseStopped = true;
+        try { es.close(); } catch (_) {}
+        this.statusMessage = e.message;
+        this.starting = false; this.stopping = false;
+      }
     },
 
     async refreshStatus() {
@@ -513,6 +559,9 @@ document.addEventListener('alpine:init', () => {
       if (Array.isArray(s.defaultProcessProxyProcesses) && s.defaultProcessProxyProcesses.length) {
         this.defaultProcessProxyProcesses = s.defaultProcessProxyProcesses;
       }
+      // An empty/absent value means the session is either not proxying by request or
+      // proxying fine; only a non-empty string is a failure to surface.
+      this.processProxyError = s.processProxyError || '';
       if ((s.awaiting === 'sms' || s.awaiting === 'callback') &&
           (!this.modal.show || this.modal.inputKind !== s.awaiting)) {
         this.modal = {
@@ -558,6 +607,17 @@ document.addEventListener('alpine:init', () => {
       }
     },
 
+    // Switching to the log tab must land at the newest line even when no new log
+    // arrives: `flushLogs` only scrolls a batch it is holding, so a quiet stream
+    // would leave the viewer wherever it was left.
+    showLogs() {
+      this.tab = 'logs';
+      this.$nextTick(() => {
+        const el = this.$refs.logViewer;
+        if (el) el.scrollTop = el.scrollHeight;
+      });
+    },
+
     clearLogs() {
       this._pendingLogs = [];
       this.logs = [];
@@ -573,6 +633,32 @@ document.addEventListener('alpine:init', () => {
           body: JSON.stringify(this.settings),
         });
       } catch (e) {}
+    },
+
+    /// Debounced [`persistSettings`], for controls the user edits keystroke by
+    /// keystroke. Without it the browser-args textarea would POST on every key,
+    /// and without *any* save those edits were silently lost until the next
+    /// connect — the same trap the browser `<select>` had.
+    schedulePersist() {
+      if (this._persistTimer) clearTimeout(this._persistTimer);
+      this._persistTimer = setTimeout(() => {
+        this._persistTimer = null;
+        this.persistSettings();
+      }, 400);
+    },
+
+    /// Re-align a `<select>` with its bound value after `x-for` rebuilt the
+    /// options. Alpine patches the options after the element was initialised, so
+    /// a value that arrived before the option existed (the browser detected
+    /// asynchronously) is left showing the first entry even though the model
+    /// still holds the path.
+    syncSelect(el, value) {
+      const want = value || '';
+      if (el.value === want) return;
+      // Only assign when the option really exists, otherwise the browser resets
+      // the select to its first entry and the display is wrong again.
+      const has = Array.prototype.some.call(el.options, (o) => o.value === want);
+      if (has) el.value = want;
     },
 
     async onStart() {

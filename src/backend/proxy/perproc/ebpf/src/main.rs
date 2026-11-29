@@ -54,10 +54,10 @@
 //!
 //! The kernel side deliberately makes no policy decision about *which* process is
 //! proxied — it only asks "is this tgid in the allowlist". Matching executable
-//! names in BPF is not possible anyway (`bpf_get_current_comm` is unavailable from
-//! `cgroup/sock_addr` and `comm` is truncated at 15 bytes, which would break the
-//! wildcard patterns the UI advertises), so the name → SOCKS5-or-direct decision
-//! stays in userspace where the process list lives.
+//! names in BPF is not workable regardless of which helpers a given kernel exposes:
+//! `comm` is truncated to 15 bytes, which breaks the wildcard patterns the UI
+//! advertises, so the name → SOCKS5-or-direct decision stays in userspace where the
+//! process list lives.
 
 #![no_std]
 #![no_main]
@@ -467,6 +467,13 @@ fn bind_source_port(sock_addr: *mut bpf_sock_addr, port: u16) -> bool {
 /// long means the pool is effectively full.
 const MAX_PORT_PROBES: u32 = 32;
 
+/// Minimum age before a `recvmsg4` rewrites a flow's record.
+///
+/// The receive path runs once per inbound datagram, so an unconditional write would
+/// take the map bucket lock per packet for a timestamp that only has to stay below
+/// the userspace TTL (360 s).
+const REFRESH_INTERVAL_NS: u64 = 5_000_000_000;
+
 /// Try a random slice of the pool until the kernel accepts a port.
 ///
 /// Returns the reserved port. Every failure is an ordinary "that port is in use"
@@ -489,7 +496,7 @@ fn reserve_pool_port(sock_addr: *mut bpf_sock_addr) -> Option<u16> {
         if probe >= count {
             break;
         }
-        let offset = (start + probe) % count;
+        let offset = start.wrapping_add(probe) % count;
         let port = base.wrapping_add(offset);
         if port != 0 && port <= u32::from(u16::MAX) {
             let port = port as u16;
@@ -655,7 +662,10 @@ pub fn connect4(ctx: SockAddrContext) -> i32 {
         return 1;
     };
     let destination = u32::from_be(fields.user_ip4);
-    if !should_redirect(destination) {
+    // A zero port is not a real connect() target — the kernel keeps such a socket
+    // unconnected — and recording it would hand the relay a destination it cannot
+    // dial.
+    if read_port(fields.user_port) == 0 || !should_redirect(destination) {
         return 1;
     }
     if is_udp(&fields) {
@@ -704,7 +714,14 @@ pub fn connect6(ctx: SockAddrContext) -> i32 {
         return 1;
     };
     let tgid = current_tgid();
-    if !is_tcp(&fields) || is_excluded(tgid) || !is_selected(tgid) {
+    // A zero port is not a real `connect()` target — the kernel keeps such a socket
+    // unconnected — and recording it would hand the relay a destination it cannot
+    // dial. Same guard as `connect4`.
+    if read_port(fields.user_port) == 0
+        || !is_tcp(&fields)
+        || is_excluded(tgid)
+        || !is_selected(tgid)
+    {
         return 1;
     }
 
@@ -803,13 +820,15 @@ pub fn sendmsg4(ctx: SockAddrContext) -> i32 {
         return 1;
     }
     let destination = u32::from_be(fields.user_ip4);
-    if !should_redirect(destination) {
+    let destination_port = read_port(fields.user_port);
+    // An unspecified destination port is `sendto()` with `sin_port = 0`, which the
+    // kernel rejects anyway; recording it would only poison the flow table.
+    if destination_port == 0 || !should_redirect(destination) {
         return 1;
     }
     let Some(relay) = udp_relay_port() else {
         return 1;
     };
-    let destination_port = read_port(fields.user_port);
     if destination_port == 53 {
         return 1;
     }
@@ -877,9 +896,16 @@ pub fn recvmsg4(ctx: SockAddrContext) -> i32 {
     // `recv()`/`read()` fires no hook at all, so userspace also refreshes on receipt;
     // this keeps a `recvfrom()` flow alive without depending on userspace (see
     // `LinuxUdpRelay::read_loop` for the path that has no hook to lean on).
-    let mut refreshed = dst;
-    refreshed.ts_ns = now_ns();
-    let _ = UDP_PORT_DST.insert(&port_key(AF_INET, u32::from(source_port)), &refreshed, 0);
+    //
+    // Throttled: a busy flow is one datagram in and one out, and a map write per
+    // packet would take the bucket lock on the receive path for nothing. Five
+    // seconds is far below the userspace TTL, so the record never ages out.
+    let now = now_ns();
+    if now.saturating_sub(dst.ts_ns) >= REFRESH_INTERVAL_NS {
+        let mut refreshed = dst;
+        refreshed.ts_ns = now;
+        let _ = UDP_PORT_DST.insert(&port_key(AF_INET, u32::from(source_port)), &refreshed, 0);
+    }
     unsafe {
         (*ptr).user_ip4 = u32::from_be(dst.ip4);
         (*ptr).user_port = write_port(dst.port as u16);

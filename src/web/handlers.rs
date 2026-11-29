@@ -190,6 +190,10 @@ pub struct StatusSnapshot {
     /// The default process list for this OS, so the UI does not have to hardcode a
     /// second copy of `default_process_proxy_processes()`.
     pub default_process_proxy_processes: Vec<String>,
+    /// Why the per-process proxy is not running although the session wants it, if
+    /// that is the case. Without this the UI only showed "connected" and whatever
+    /// the user believed was proxied went out directly.
+    pub process_proxy_error: Option<String>,
 }
 
 pub async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
@@ -211,6 +215,7 @@ pub async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
         process_proxy_supported: crate::backend::proxy::perproc::is_supported(),
         default_process_proxy_processes:
             crate::backend::launch_options::default_process_proxy_processes(),
+        process_proxy_error: snap.process_proxy_error,
     })
     .into_response()
 }
@@ -309,6 +314,7 @@ mod tests {
             os: "linux".to_string(),
             process_proxy_supported: true,
             default_process_proxy_processes: vec!["xfreerdp".to_string()],
+            process_proxy_error: Some("WinDivert64.sys is missing".to_string()),
         };
         let json = serde_json::to_value(&snapshot).expect("snapshot must serialise");
         let object = json.as_object().expect("snapshot is an object");
@@ -319,6 +325,7 @@ mod tests {
             "os",
             "processProxySupported",
             "defaultProcessProxyProcesses",
+            "processProxyError",
         ] {
             assert!(object.contains_key(key), "missing key {key} in {json}");
         }

@@ -8,13 +8,15 @@ use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
-use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::Security::{
+    GetTokenInformation, TokenElevation, TOKEN_ASSIGN_PRIMARY, TOKEN_ELEVATION, TOKEN_QUERY,
+};
 use windows::Win32::System::Console::{
     AllocConsole, GenerateConsoleCtrlEvent, GetConsoleWindow, CTRL_BREAK_EVENT,
 };
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForSingleObject,
-    PROCESS_SYNCHRONIZE,
+    PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOW};
@@ -196,6 +198,101 @@ impl Drop for SingleInstanceGuard {
             let _ = CloseHandle(self.handle);
         }
     }
+}
+
+/// Launch `program` with `argv` using the desktop shell's (normal user) token.
+///
+/// The GUI elevates itself for TUN mode and the per-process proxy, and anything it
+/// starts would inherit the High-integrity token. That is wrong for the browser it
+/// is asked to open: an elevated browser cannot talk to the user's already-running
+/// instance (drag-and-drop and IPC break), runs with Administrator rights, and the
+/// EIP portal has no need for them.
+///
+/// `CreateProcessWithTokenW` with a token duplicated from `explorer.exe` restores
+/// the un-elevated integrity level. Failure is reported so the caller can decide to
+/// fall back; it is not an error the user needs to see on its own.
+pub fn spawn_unelevated(program: &str, argv: &[String]) -> Result<(), String> {
+    use windows::Win32::Security::{
+        DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_DUPLICATE,
+    };
+    use windows::Win32::System::Threading::{
+        CreateProcessWithTokenW, GetCurrentProcessId, LOGON_WITH_PROFILE, PROCESS_CREATION_FLAGS,
+        PROCESS_INFORMATION, STARTUPINFOW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+
+    unsafe {
+        // The desktop shell runs at the user's normal integrity level; its token is
+        // the one the browser should have.
+        let shell = GetShellWindow();
+        if shell.0.is_null() {
+            return Err("the desktop shell window was not found".to_string());
+        }
+        let mut shell_pid = 0u32;
+        GetWindowThreadProcessId(shell, Some(&mut shell_pid));
+        if shell_pid == 0 {
+            return Err("the desktop shell process id could not be determined".to_string());
+        }
+        if shell_pid == GetCurrentProcessId() {
+            // Nothing was elevated (or the shell is us): spawning normally is enough.
+            return Err("the desktop shell is this process".to_string());
+        }
+
+        let process = OpenProcess(PROCESS_QUERY_INFORMATION, false, shell_pid)
+            .map_err(|err| format!("cannot open the desktop shell process: {err}"))?;
+        let mut shell_token = HANDLE::default();
+        let opened = OpenProcessToken(process, TOKEN_DUPLICATE | TOKEN_QUERY, &mut shell_token);
+        let _ = CloseHandle(process);
+        opened.map_err(|err| format!("cannot open the desktop shell token: {err}"))?;
+
+        let mut primary = HANDLE::default();
+        let duplicated = DuplicateTokenEx(
+            shell_token,
+            TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut primary,
+        );
+        let _ = CloseHandle(shell_token);
+        duplicated.map_err(|err| format!("cannot duplicate the desktop shell token: {err}"))?;
+
+        let mut command_line: String = escape_arg(program);
+        for arg in argv {
+            command_line.push(' ');
+            command_line.push_str(&escape_arg(arg));
+        }
+        let mut command_line_w = to_wide_str(&command_line);
+        // `CreateProcessWithTokenW` may modify the buffer, so it needs a writable
+        // one — `to_wide_str` already gives us a `Vec<u16>` of our own.
+        let program_w = to_wide_str(program);
+        let startup = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut info = PROCESS_INFORMATION::default();
+        let created = CreateProcessWithTokenW(
+            primary,
+            LOGON_WITH_PROFILE,
+            PCWSTR(program_w.as_ptr()),
+            windows::core::PWSTR(command_line_w.as_mut_ptr()),
+            PROCESS_CREATION_FLAGS(0),
+            None,
+            PCWSTR::null(),
+            &startup,
+            &mut info,
+        );
+        let _ = CloseHandle(primary);
+        created
+            .map_err(|err| format!("cannot start {program} with the desktop shell token: {err}"))?;
+
+        // The browser is not our child, so nothing waits for it once the handles are
+        // closed — which is the point: closing them releases the kernel objects and
+        // leaves no zombie (Windows has no zombie state).
+        let _ = CloseHandle(info.hProcess);
+        let _ = CloseHandle(info.hThread);
+    }
+    Ok(())
 }
 
 /// Acquire a per-user named mutex. Returns `AlreadyRunning` when the OS reports
