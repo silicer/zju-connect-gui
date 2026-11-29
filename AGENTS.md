@@ -58,8 +58,10 @@ src/
       perproc/                 per-process proxy (no third-party proxifier)
         mod.rs                 ProcessPolicy, PerProcProxy facade, is_active
         relay.rs               userspace SOCKS5 relay + NAT table/resolver
-        socks5.rs              minimal SOCKS5 client (CONNECT, RFC 1928/1929)
-        packet.rs              IPv4/IPv6 TCP parse + in-place rewrite
+        socks5.rs              minimal SOCKS5 client (CONNECT + UDP ASSOCIATE,
+                               RFC 1928/1929)
+        udp.rs                 per-flow UDP pump over SOCKS5 associations
+        packet.rs              IPv4/IPv6 TCP/UDP parse, rewrite, build
         windows.rs             WinDivert capture, SYN reflection (x86_64)
         linux.rs               aya loader: cgroup/connect4+connect6+sockops
         ebpf/                  #![no_std] eBPF crate (workspace member)
@@ -161,9 +163,9 @@ refuses to start on Linux with an actionable message.
 ## What's deferred (intentionally)
 
 - macOS validation (compiles, not exercised on CI)
-- UDP proxying: the per-process proxy is TCP-only on both platforms (RDP falls
-  back to TCP when the UDP transport cannot be proxied, so this is a
-  performance limitation rather than a functional one)
+- UDP proxying on Linux: Windows relays UDP through the same SOCKS5 listener,
+  but Linux is TCP-only there (the cgroup `connect` hook runs before a source
+  port is assigned and `sendmsg` is skipped for a connected socket)
 
 ## Known build pitfalls
 

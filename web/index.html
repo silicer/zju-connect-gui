@@ -121,7 +121,7 @@
             style="font-family:monospace;font-size:0.8rem"></textarea>
         </label>
         <p style="font-size:0.75rem;color:var(--pico-muted-color);margin-top:0.3rem">
-          💡 修改进程列表后，需停止并重新连接才生效；仅 TCP 流量会被代理
+          💡 修改进程列表后，需停止并重新连接才生效；Windows 会代理 TCP + UDP，Linux 目前仅代理 TCP
         </p>
         <p x-show="needsElevation" style="font-size:0.75rem;color:#f59e0b;margin-top:0.3rem">
           ⚠️ 此功能需要管理员/root 权限

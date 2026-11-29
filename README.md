@@ -228,8 +228,14 @@ off-the-shelf proxifiers:
   new one is routed, and the NAT table only ages out entries that never got
   accepted or are already closed — an established RDP session is not swept away
   after a minute.
-- **TCP only.** RDP falls back to TCP when its UDP transport is unavailable, so
-  this is a performance limitation, not a functional one.
+- **TCP everywhere, plus UDP on Windows.** On Windows every UDP flow of a listed
+  process is relayed through the same SOCKS5 listener (one association per flow,
+  replies synthesised back into the application's socket), so QUIC/HTTP3, DTLS
+  and VOIP traffic is proxied too. On Linux only TCP is proxied: the cgroup
+  `connect` hook fires before the kernel assigns a source port and the `sendmsg`
+  hook is skipped for a socket that already called `connect()`, so a UDP path
+  needs a socket-cookie keyed rewrite that does not exist yet — UDP there simply
+  keeps its direct behaviour.
 
 Limitations: needs administrator/root; on Windows it is IPv4-only (the
 attribution table and the relay are IPv4) and x86_64-only (WinDivert ships no
@@ -251,7 +257,7 @@ a log line explaining why.
   on a desktop that ships none of them, pick a detected browser from the
   list instead.
 - macOS compiles but is not exercised in CI.
-- The per-process proxy is TCP-only and has no macOS backend.
+- The per-process proxy is TCP-only on Linux and has no macOS backend.
 - **The per-process proxy does not put name resolution into the tunnel.** A
   proxied application still resolves hostnames locally, so
   `mstsc /v:<intranet-host>` / `xfreerdp /v:<intranet-host>` fails unless the

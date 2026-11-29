@@ -1,4 +1,4 @@
-//! In-place rewriting of captured IPv4/IPv6 TCP packets.
+//! In-place rewriting of captured IPv4/IPv6 TCP packets and UDP datagrams.
 //!
 //! This is deliberately platform independent and dependency free so that it can
 //! be unit tested everywhere — the only caller is the Windows WinDivert layer,
@@ -6,7 +6,7 @@
 //! *which* packets to touch lives in `windows.rs`; everything that *alters* them
 //! lives here.
 //!
-//! The two rewrites we need:
+//! The rewrites we need for TCP:
 //!
 //! * **Redirect** an outbound SYN: swap the addresses and replace the
 //!   destination port with the relay port, then inject it back as *inbound*.
@@ -19,6 +19,12 @@
 //!   port as its source port, so swapping the addresses and putting the
 //!   application's source port back makes it look like a reply from the real
 //!   server.
+//!
+//! UDP has no handshake to redirect, so a datagram cannot be reflected: the
+//! application's socket stays `connect()`ed to the real destination and the
+//! captured datagram is *consumed*. The answer has to be synthesised with
+//! [`build_udp_datagram`] and injected as inbound traffic, which is why this
+//! module can also build packets from scratch, not just rewrite them.
 //!
 //! Checksums are recomputed here rather than delegated to
 //! `WinDivertHelperCalcChecksums`, so the arithmetic is covered by tests. The
