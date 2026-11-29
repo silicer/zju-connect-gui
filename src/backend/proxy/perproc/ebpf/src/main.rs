@@ -790,10 +790,9 @@ pub fn record_source_port(ctx: SockOpsContext) -> u32 {
 /// reject every IPv4 datagram of every process in the cgroup — including the ones
 /// we deliberately keep direct, such as DNS on port 53.
 ///
-/// A rewritten datagram keeps its destination *address* (the relay is a UDP socket
-/// bound on the same machine, so `127.0.0.1` would make the reply's source address
-/// wrong for a socket that never called `connect()`); only `user_port` becomes the
-/// relay port.
+/// Both `user_ip4` and `user_port` are rewritten, exactly as in the connect path:
+/// the datagram has to land on the relay's loopback listener. The reply's source
+/// address is what [`recvmsg4`] restores, so the application never sees the relay.
 #[cgroup_sock_addr(sendmsg4)]
 pub fn sendmsg4(ctx: SockAddrContext) -> i32 {
     let ptr = ctx.sock_addr;
