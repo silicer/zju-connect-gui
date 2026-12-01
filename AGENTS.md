@@ -74,7 +74,9 @@ src/
   backend/                     OS-agnostic core
     launch_options.rs          fields + normalize + validate + build_args;
                                password is written to a private --config file
-                               (write_private_config), never into argv
+                               (write_private_config), never into argv;
+                               login_mode_device emits -login-mode
+                               browser/device (never the core's `auto`)
     settings_store.rs          gui_settings.json (reapplies fixed defaults
                                on load AND save); with_legacy_dir reads a
                                pre-move file next to the executable once
@@ -160,6 +162,26 @@ web/
 tests/
   proxy_manager.rs             integration tests with shell-script mock binary
 ```
+
+## The zju-connect core
+
+The GUI never bundles its own VPN implementation: it spawns `bin/zju-connect`
+(`LaunchOptions::build_args` + `ProxyManager`). That binary is **built from
+source** by `build-packages.yml`, not downloaded — the SCMCC gateway needs the
+`-login-mode` switch, which no upstream release binary carries.
+
+- Repo/branch: `silicer/zju-connect`, commit pinned by `ZJU_CONNECT_REF` at the
+  top of the workflow (currently the `scmcc` tip). Bump it only after the new tip
+  has been reviewed; a rebuild of the same GUI commit must ship the same core.
+- Toolchain: `ZJU_CONNECT_GO_VERSION`; the core's `go.mod` requires 1.25.6.
+- Build: `CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -buildid= -X
+  main.zjuConnectVersion=<sha>"`. No cgo, so every target cross-compiles from any
+  runner.
+- `-login-mode` is always passed explicitly (`browser` by default, `device` when
+  the UI's 客户端模式 box is ticked). Passing nothing would let the core's `auto`
+  heuristic choose an identity the user did not ask for.
+- Linux asserts the result is statically linked; macOS cannot (every Mach-O
+  binary links libSystem), and Windows is not asserted at all.
 
 ## Adding a new launch_options field
 

@@ -151,6 +151,13 @@
       <input type="checkbox" x-model="settings.debugDump" @change="persistSettings()">
       调试转储
     </label>
+    <label>
+      <input type="checkbox" x-model="settings.loginModeDevice" @change="persistSettings()">
+      客户端模式
+    </label>
+    <p style="font-size:0.75rem;color:var(--pico-muted-color);margin-left:1.5rem;margin-top:0.2rem">
+      💡 不勾选时以浏览器门户身份登录（<code>-login-mode browser</code>）；勾选后以原生客户端身份登录（<code>-login-mode device</code>），网关可能要求设备注册
+    </p>
 
     <!-- EIP 打开设置 -->
     <div style="margin-top:0.8rem;padding-top:0.6rem;border-top:1px solid var(--pico-muted-border-color)">
@@ -391,6 +398,7 @@ document.addEventListener('alpine:init', () => {
       username: '', password: '',
       socksBind: '127.0.0.1:1080', httpBind: '127.0.0.1:8888',
       tunMode: true, debugDump: false,
+      loginModeDevice: false,
       eipAutoOpen: true,
       eipBrowserProgram: '', eipBrowserArgs: [],
       proxybridgeEnabled: false, proxybridgeProcesses: [...fallbackProcessProxyProcesses],

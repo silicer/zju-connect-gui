@@ -1,8 +1,9 @@
 use crate::backend::fs_util::{read_private_for_user, write_private_for_user};
 use crate::backend::launch_options::{
     default_process_proxy_processes, normalize_launch_options, LaunchOptions, DEFAULT_AUTH_TYPE,
-    DEFAULT_CLIENT_DATA_FILE, DEFAULT_EIP_AUTO_OPEN, DEFAULT_LOGIN_DOMAIN, DEFAULT_PORT,
-    DEFAULT_PROTOCOL, DEFAULT_SECONDARY_DNS_SERVER, DEFAULT_SERVER,
+    DEFAULT_CLIENT_DATA_FILE, DEFAULT_EIP_AUTO_OPEN, DEFAULT_LOGIN_DOMAIN,
+    DEFAULT_LOGIN_MODE_DEVICE, DEFAULT_PORT, DEFAULT_PROTOCOL, DEFAULT_SECONDARY_DNS_SERVER,
+    DEFAULT_SERVER,
 };
 use std::fs;
 use std::io;
@@ -42,6 +43,7 @@ pub fn default_launch_options() -> LaunchOptions {
     defaults.login_domain = DEFAULT_LOGIN_DOMAIN.into();
     defaults.client_data_file = DEFAULT_CLIENT_DATA_FILE.into();
     defaults.eip_auto_open = DEFAULT_EIP_AUTO_OPEN;
+    defaults.login_mode_device = DEFAULT_LOGIN_MODE_DEVICE;
     defaults.tun_mode = true;
     defaults.process_proxy_processes = default_process_proxy_processes();
     defaults

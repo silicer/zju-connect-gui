@@ -89,10 +89,16 @@ zju-connect-gui          # zju-connect-gui.exe on Windows
 bin/zju-connect          # bin\zju-connect.exe on Windows
 ```
 
-The core is the matching asset from the latest
-[Mythologyli/zju-connect](https://github.com/Mythologyli/zju-connect) release
-(`linux-amd64`/`linux-arm64`, `windows-amd64`/`windows-arm64`,
-`darwin-arm64`), fetched at build time; the build log prints the tag it used.
+The core is compiled from source at build time, from the `scmcc` branch of
+[silicer/zju-connect](https://github.com/silicer/zju-connect) pinned to a commit
+SHA in `build-packages.yml` (`ZJU_CONNECT_REF`); the build log prints the commit
+it used. It is built rather than downloaded because the SCMCC gateway needs the
+`-login-mode` switch (`browser` / `device`), which no upstream release binary
+carries — that switch is the GUI's 客户端模式 setting.
+
+The repository variables `ZJU_CONNECT_REPO`, `ZJU_CONNECT_REF` and
+`ZJU_CONNECT_GO_VERSION` override the pinned values without a code change when a
+new tip has been reviewed.
 
 Windows x86_64 additionally ships `windivert/` (`WinDivert.dll`,
 `WinDivert64.sys`). The per-process proxy installs the signed WinDivert driver as

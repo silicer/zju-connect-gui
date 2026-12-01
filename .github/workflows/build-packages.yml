@@ -22,6 +22,16 @@ permissions:
 env:
   APP_NAME: zju-connect-gui
   EBPF_NIGHTLY: nightly-2026-11-25
+  # ── zju-connect core ──
+  # Built from source rather than downloaded: the SCMCC gateway needs the
+  # `-login-mode` switch, which upstream's release binaries do not carry.
+  # Pin the branch tip as a commit SHA so a rebuild of the same GUI commit ships
+  # the same core; move it forward only after the new tip has been reviewed.
+  ZJU_CONNECT_REPO: "${{ vars.ZJU_CONNECT_REPO || 'silicer/zju-connect' }}"
+  ZJU_CONNECT_REF: "${{ vars.ZJU_CONNECT_REF || '2780109d74d654ac41291b4f352accfc3f93be77' }}" # scmcc
+  # Read by the core's own build; `go 1.25.6` in its go.mod, so the toolchain has
+  # to be at least that. Pinned for the same reason the eBPF nightly is.
+  ZJU_CONNECT_GO_VERSION: "${{ vars.ZJU_CONNECT_GO_VERSION || '1.25.6' }}"
 
 jobs:
   # ── Linux (x86_64 native + arm64 native) — static musl ──────────────
@@ -34,9 +44,8 @@ jobs:
   # Static linking is compatible with the per-process proxy: it is
   # implemented in-process (aya loads the eBPF object embedded in the
   # binary, and the SOCKS5 relay is plain tokio sockets), so nothing is
-  # `dlopen`ed at run time. `zju-connect` is unaffected either: upstream
-  # ships it as an already-static Go binary that is spawned as a child
-  # process.
+  # `dlopen`ed at run time. `zju-connect` is unaffected either: it is built
+  # from source as a static Go binary and spawned as a child process.
   build-linux:
     name: Linux (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
@@ -47,11 +56,11 @@ jobs:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
             arch: x86_64
-            core: zju-connect-linux-amd64.zip
+            goarch: amd64
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             arch: arm64
-            core: zju-connect-linux-arm64.zip
+            goarch: arm64
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -68,6 +77,18 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}
+
+      # The zju-connect core is compiled here too (see "Build zju-connect core"),
+      # so the runner needs a Go toolchain. Pinned: the core's go.mod requires
+      # 1.25.6, and a floating `stable` would turn a release build red for
+      # reasons unrelated to the change being released.
+      - name: Install Go (zju-connect core)
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: ${{ env.ZJU_CONNECT_GO_VERSION }}
+          # No go.sum in this repository (it is Rust); the core's modules are
+          # fetched fresh by `go build`, so a module cache would be empty anyway.
+          cache: false
 
       # ── eBPF backend (Linux): the per-process proxy embeds a small
       #    `bpfel-unknown-none` object that build.rs compiles with aya-build.
@@ -142,46 +163,43 @@ jobs:
           fi
           echo "OK: ${{ env.APP_NAME }} is statically linked"
 
-      - name: Download zju-connect core
+      - name: Build zju-connect core
+        # Built from source, not downloaded: the SCMCC gateway needs the
+        # `-login-mode` switch, which no upstream release binary carries.
         env:
-          ASSET: ${{ matrix.core }}
-          ARCH: ${{ matrix.arch }}
-          GH_TOKEN: ${{ github.token }}
-          # Pinned release. Re-running the same commit must ship the same core
-          # binary, so the tag and the per-asset digests are hard-coded here; the
-          # repository variables still override them without a code change when a
-          # new release has been reviewed.
-          PIN: "${{ vars.ZJU_CONNECT_TAG || 'v1.3.1' }}"
-          SHA256_X86_64: "${{ vars.ZJU_CONNECT_SHA256_LINUX_X86_64 || 'd7cd61a580b085570a364202c97d32fd9f07b38eb0dda75675a44067b9764238' }}"
-          SHA256_ARM64: "${{ vars.ZJU_CONNECT_SHA256_LINUX_ARM64 || '33c13ae0cc276a55d4777bd7bafc1e4bcc534143100306904e874ccba4fad625' }}"
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
         run: |
-          # The GUI launches `<app_dir>/bin/zju-connect`, so ship the core next to
-          # it, ready to run. Resolve the tag first (authenticated, so no API rate
-          # limit) and download *by tag* rather than via `latest/download`, so the
-          # version reported in the log is the one actually packaged.
-          tag="$PIN"
-          if [ -z "$tag" ]; then
-            tag=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-              https://api.github.com/repos/Mythologyli/zju-connect/releases/latest \
-              | jq -er '.tag_name')
-          fi
-          test -n "$tag" || { echo "::error::cannot resolve the zju-connect release tag"; exit 1; }
-          echo "zju-connect core: $tag ($ASSET)"
-          curl -fsSL -o core.zip \
-            "https://github.com/Mythologyli/zju-connect/releases/download/$tag/$ASSET"
-          case "$ARCH" in
-            x86_64) expected_sha256="$SHA256_X86_64" ;;
-            arm64)  expected_sha256="$SHA256_ARM64" ;;
-            *)      expected_sha256="" ;;
-          esac
-          test -n "$expected_sha256" || {
-            echo "::error::no pinned zju-connect SHA-256 for linux/$ARCH; refusing to package an unverified core"
+          set -euo pipefail
+          # Same shape the download used to produce: a `core/zju-connect` file
+          # that the packaging step installs into `bin/`. `rm -rf` first: a
+          # retried job reuses the workspace and `git clone` refuses a
+          # non-empty destination.
+          rm -rf core-src core
+          git clone --filter=blob:none --quiet \
+            "https://github.com/${ZJU_CONNECT_REPO}.git" core-src
+          git -C core-src checkout --quiet "$ZJU_CONNECT_REF"
+          # Print what was actually built, so the log pins the provenance of the
+          # binary inside the package.
+          echo "zju-connect core: $ZJU_CONNECT_REPO@$(git -C core-src rev-parse HEAD)"
+          # `-buildid=` and `-trimpath` keep the binary reproducible-ish and free
+          # of runner paths; `-s -w` drops the symbol table, as upstream does.
+          (
+            cd core-src
+            version_flags="-X main.zjuConnectVersion=${ZJU_CONNECT_REF:0:12}"
+            go build -v -trimpath \
+              -ldflags "-s -w -buildid= ${version_flags}" \
+              -o ../core/zju-connect .
+          )
+          test -x core/zju-connect || { echo "::error::core build produced no binary"; exit 1; }
+          file core/zju-connect
+          # A dynamically linked core would need a loader the shipped package does
+          # not carry, and the Go runtime is pure static with CGO off.
+          if readelf -l core/zju-connect | grep -q INTERP; then
+            echo "::error::the zju-connect core is dynamically linked"
             exit 1
-          }
-          echo "${expected_sha256}  core.zip" | sha256sum -c -
-          unzip -o -q core.zip -d core
-          rm -f core.zip
-          chmod +x core/zju-connect
+          fi
 
       - name: Package tarball
         run: |
@@ -219,11 +237,11 @@ jobs:
           - target: x86_64-pc-windows-msvc
             os: windows-2022
             arch: x86_64
-            core: zju-connect-windows-amd64.zip
+            goarch: amd64
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
             arch: arm64
-            core: zju-connect-windows-arm64.zip
+            goarch: arm64
 
     steps:
       - name: Checkout
@@ -241,6 +259,18 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}
+
+      # The zju-connect core is compiled here too (see "Build zju-connect core"),
+      # so the runner needs a Go toolchain. Pinned: the core's go.mod requires
+      # 1.25.6, and a floating `stable` would turn a release build red for
+      # reasons unrelated to the change being released.
+      - name: Install Go (zju-connect core)
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: ${{ env.ZJU_CONNECT_GO_VERSION }}
+          # No go.sum in this repository (it is Rust); the core's modules are
+          # fetched fresh by `go build`, so a module cache would be empty anyway.
+          cache: false
 
       # ── WinDivert driver (x86_64 only) ──
       # The per-process proxy captures packets with WinDivert and auto-installs
@@ -285,41 +315,42 @@ jobs:
       - name: cargo build --release
         run: cargo build --release --target ${{ matrix.target }}
 
-      - name: Download zju-connect core
+      - name: Build zju-connect core
+        # Built from source, not downloaded: the SCMCC gateway needs the
+        # `-login-mode` switch, which no upstream release binary carries.
         shell: pwsh
         env:
-          ASSET: ${{ matrix.core }}
-          ARCH: ${{ matrix.arch }}
-          GH_TOKEN: ${{ github.token }}
-          # Pinned release; see the Linux job for what the defaults are for.
-          PIN: "${{ vars.ZJU_CONNECT_TAG || 'v1.3.1' }}"
-          SHA256_X86_64: "${{ vars.ZJU_CONNECT_SHA256_WINDOWS_X86_64 || 'e14de6f0ede80f5ad9b6b865d33c61960206f27d02eb24f81643c709d97265c8' }}"
-          SHA256_ARM64: "${{ vars.ZJU_CONNECT_SHA256_WINDOWS_ARM64 || '3701487b9d03b14351fd38a14f7c5137be3bc17668557a6603221e56e5be5eff' }}"
+          GOOS: windows
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
         run: |
-          # The GUI launches `<app_dir>\bin\zju-connect.exe`, so ship the core
-          # next to it, ready to run. Resolve the tag first (authenticated, so no
-          # API rate limit) and download *by tag* rather than via
-          # `latest/download`, so the version reported in the log is the one
-          # actually packaged.
-          $headers = @{ Authorization = "Bearer $env:GH_TOKEN" }
-          $tag = $env:PIN
-          if (-not $tag) {
-            $tag = (Invoke-RestMethod -Uri 'https://api.github.com/repos/Mythologyli/zju-connect/releases/latest' -Headers $headers).tag_name
+          # Same shape the download used to produce: a `core\zju-connect.exe`
+          # that the packaging step installs into `bin\`. Remove leftovers
+          # first: a retried job reuses the workspace and `git clone` refuses a
+          # non-empty destination.
+          if (Test-Path core-src) { Remove-Item -Recurse -Force core-src }
+          if (Test-Path core) { Remove-Item -Recurse -Force core }
+          git clone --filter=blob:none --quiet "https://github.com/$env:ZJU_CONNECT_REPO.git" core-src
+          if ($LASTEXITCODE -ne 0) { throw "git clone failed" }
+          git -C core-src checkout --quiet $env:ZJU_CONNECT_REF
+          if ($LASTEXITCODE -ne 0) { throw "git checkout $env:ZJU_CONNECT_REF failed" }
+          $headSha = (git -C core-src rev-parse HEAD).Trim()
+          Write-Host "zju-connect core: $env:ZJU_CONNECT_REPO@$headSha"
+          New-Item -ItemType Directory -Force -Path core | Out-Null
+          # `-buildid=` and `-trimpath` keep the binary reproducible-ish and free
+          # of runner paths; `-s -w` drops the symbol table, as upstream does.
+          $versionFlags = "-X main.zjuConnectVersion=$($env:ZJU_CONNECT_REF.Substring(0,12))"
+          Push-Location core-src
+          try {
+            go build -v -trimpath -ldflags "-s -w -buildid= $versionFlags" -o ..\core\zju-connect.exe .
+            if ($LASTEXITCODE -ne 0) { throw "go build failed" }
+          } finally {
+            Pop-Location
           }
-          if (-not $tag) { Write-Error 'cannot resolve the zju-connect release tag'; exit 1 }
-          Write-Host "zju-connect core: $tag ($env:ASSET)"
-          Invoke-WebRequest -Uri "https://github.com/Mythologyli/zju-connect/releases/download/$tag/$env:ASSET" -OutFile core.zip
-          $expectedSha256 = if ($env:ARCH -eq 'x86_64') { $env:SHA256_X86_64 } elseif ($env:ARCH -eq 'arm64') { $env:SHA256_ARM64 } else { '' }
-          if (-not $expectedSha256) {
-            Write-Error "no pinned zju-connect SHA-256 for windows/$env:ARCH; refusing to package an unverified core"
-            exit 1
+          if (-not (Test-Path core\zju-connect.exe)) {
+            throw "core build produced no binary"
           }
-          $actual = (Get-FileHash -Algorithm SHA256 -Path core.zip).Hash.ToLower()
-          if ($actual -ne $expectedSha256.ToLower()) {
-            throw "zju-connect core checksum mismatch: got $actual, expected $expectedSha256"
-          }
-          Expand-Archive -Path core.zip -DestinationPath core -Force
-          Remove-Item core.zip
+          Get-Item core\zju-connect.exe | Select-Object Name, Length
 
       - name: Package artifact
         shell: pwsh
@@ -369,42 +400,56 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
+      # The zju-connect core is compiled here too (see "Build zju-connect core"),
+      # so the runner needs a Go toolchain. Pinned: the core's go.mod requires
+      # 1.25.6, and a floating `stable` would turn a release build red for
+      # reasons unrelated to the change being released.
+      - name: Install Go (zju-connect core)
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: ${{ env.ZJU_CONNECT_GO_VERSION }}
+          # No go.sum in this repository (it is Rust); the core's modules are
+          # fetched fresh by `go build`, so a module cache would be empty anyway.
+          cache: false
+
       # macOS: the per-process proxy has no supported intercept mechanism here
       # (no WinDivert, no cgroup/eBPF connect hook) and is compiled out.
 
       - name: cargo build --release
         run: cargo build --release --target aarch64-apple-darwin
 
-      - name: Download zju-connect core
+      - name: Build zju-connect core
+        # Built from source, not downloaded: the SCMCC gateway needs the
+        # `-login-mode` switch, which no upstream release binary carries.
         env:
-          ASSET: zju-connect-darwin-arm64.zip
-          GH_TOKEN: ${{ github.token }}
-          # Pinned release; see the Linux job for what the defaults are for.
-          PIN: "${{ vars.ZJU_CONNECT_TAG || 'v1.3.1' }}"
-          EXPECTED_SHA256: "${{ vars.ZJU_CONNECT_SHA256_MACOS_ARM64 || '1003088f144a178c3fe0b8ebb4e00ee93f2aa8a53876db97b521e5afc82cdba2' }}"
+          GOOS: darwin
+          GOARCH: arm64
+          CGO_ENABLED: "0"
         run: |
-          # The GUI launches `<app_dir>/bin/zju-connect`, so ship the core next to
-          # it, ready to run. Resolve the tag first (authenticated, so no API rate
-          # limit) and download *by tag* rather than via `latest/download`, so the
-          # version reported in the log is the one actually packaged.
-          tag="$PIN"
-          if [ -z "$tag" ]; then
-            tag=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-              https://api.github.com/repos/Mythologyli/zju-connect/releases/latest \
-              | jq -er '.tag_name')
-          fi
-          test -n "$tag" || { echo "::error::cannot resolve the zju-connect release tag"; exit 1; }
-          echo "zju-connect core: $tag ($ASSET)"
-          curl -fsSL -o core.zip \
-            "https://github.com/Mythologyli/zju-connect/releases/download/$tag/$ASSET"
-          test -n "$EXPECTED_SHA256" || {
-            echo "::error::no pinned zju-connect SHA-256 for macos/arm64; refusing to package an unverified core"
-            exit 1
-          }
-          echo "${EXPECTED_SHA256}  core.zip" | shasum -a 256 -c -
-          unzip -o -q core.zip -d core
-          rm -f core.zip
-          chmod +x core/zju-connect
+          set -euo pipefail
+          # Same shape the download used to produce: a `core/zju-connect` file
+          # that the packaging step installs into `bin/`. `rm -rf` first: a
+          # retried job reuses the workspace and `git clone` refuses a
+          # non-empty destination.
+          rm -rf core-src core
+          git clone --filter=blob:none --quiet \
+            "https://github.com/${ZJU_CONNECT_REPO}.git" core-src
+          git -C core-src checkout --quiet "$ZJU_CONNECT_REF"
+          echo "zju-connect core: $ZJU_CONNECT_REPO@$(git -C core-src rev-parse HEAD)"
+          # `-buildid=` and `-trimpath` keep the binary reproducible-ish and free
+          # of runner paths; `-s -w` drops the symbol table, as upstream does.
+          (
+            cd core-src
+            version_flags="-X main.zjuConnectVersion=${ZJU_CONNECT_REF:0:12}"
+            go build -v -trimpath \
+              -ldflags "-s -w -buildid= ${version_flags}" \
+              -o ../core/zju-connect .
+          )
+          test -x core/zju-connect || { echo "::error::core build produced no binary"; exit 1; }
+          file core/zju-connect
+          # Deliberately no static-link assertion here: every Mach-O binary links
+          # against libSystem (macOS has no static libc), so a CGO_ENABLED=0 Go
+          # binary is still `DYLDLINK`. The Linux job can and does assert it.
 
       - name: Package tarball
         run: |

@@ -14,6 +14,16 @@ pub const DEFAULT_LOGIN_DOMAIN: &str = "AD";
 pub const DEFAULT_CLIENT_DATA_FILE: &str = "client_data.json";
 pub const DEFAULT_EIP_AUTO_OPEN: bool = true;
 
+/// aTrust client identity to present to the gateway (`-login-mode`).
+///
+/// The SCMCC gateway distinguishes a browser portal login from the native
+/// device client. `browser` is what the GUI has always effectively done, so it
+/// stays the default; `device` is opt-in because it makes the gateway treat the
+/// session as a managed endpoint and can require device registration.
+pub const DEFAULT_LOGIN_MODE_DEVICE: bool = false;
+pub const LOGIN_MODE_BROWSER: &str = "browser";
+pub const LOGIN_MODE_DEVICE: &str = "device";
+
 pub const SUPPORTED_PROTOCOLS: &[&str] = &["atrust", "easyconnect"];
 
 /// Initial per-process proxy list: one RDP client per desktop OS.
@@ -47,6 +57,10 @@ pub struct LaunchOptions {
     pub secondary_dns_server: String,
     pub auth_type: String,
     pub login_domain: String,
+    /// Present the native device client identity instead of the browser portal
+    /// one (`-login-mode device` vs `-login-mode browser`). See
+    /// [`DEFAULT_LOGIN_MODE_DEVICE`].
+    pub login_mode_device: bool,
     pub client_data_file: String,
     /// Open the EIP portal automatically after the **first** successful
     /// connection of this GUI run. The latch lives in `ProxyManager` state for
@@ -89,6 +103,7 @@ impl fmt::Debug for LaunchOptions {
             .field("secondary_dns_server", &self.secondary_dns_server)
             .field("auth_type", &self.auth_type)
             .field("login_domain", &self.login_domain)
+            .field("login_mode_device", &self.login_mode_device)
             .field("client_data_file", &self.client_data_file)
             .field("eip_auto_open", &self.eip_auto_open)
             .field("eip_browser_program", &self.eip_browser_program)
@@ -349,6 +364,19 @@ impl LaunchOptions {
             "-client-data-file".into(),
             self.client_data_file.clone(),
         ];
+        // The SCMCC core needs an explicit identity: the gateway treats the
+        // browser portal and the native device client differently, and `auto`
+        // (the core's default) picks based on what it can see locally, which is
+        // not what the user asked for. Say it outright on every launch.
+        args.push("-login-mode".into());
+        args.push(
+            if self.login_mode_device {
+                LOGIN_MODE_DEVICE
+            } else {
+                LOGIN_MODE_BROWSER
+            }
+            .into(),
+        );
         if !captcha_path.is_empty() {
             args.push("-graph-code-file".into());
             args.push(captcha_path.to_string());
@@ -640,6 +668,8 @@ mod tests {
             "AD",
             "-client-data-file",
             "client_data.json",
+            "-login-mode",
+            "browser",
             "-graph-code-file",
             "/tmp/captcha.png",
             "-tun-mode",
@@ -663,6 +693,66 @@ mod tests {
         assert!(!args.iter().any(|a| a == "-debug-dump"));
         assert!(!args.iter().any(|a| a == "-graph-code-file"));
         assert_eq!(args.first().map(String::as_str), Some("-protocol"));
+    }
+
+    /// The login mode is always stated explicitly, never left to the core's
+    /// `auto` heuristic: the gateway treats the browser portal and the native
+    /// device client as different identities.
+    #[test]
+    fn build_args_states_the_login_mode_explicitly() {
+        let browser = normalize_launch_options(LaunchOptions::default());
+        let args = browser.build_args("");
+        let mode_at = args
+            .iter()
+            .position(|a| a == "-login-mode")
+            .expect("-login-mode must always be present");
+        assert_eq!(args.get(mode_at + 1).map(String::as_str), Some("browser"));
+
+        let device = LaunchOptions {
+            login_mode_device: true,
+            ..normalize_launch_options(LaunchOptions::default())
+        };
+        let args = device.build_args("");
+        let mode_at = args
+            .iter()
+            .position(|a| a == "-login-mode")
+            .expect("-login-mode must always be present");
+        assert_eq!(args.get(mode_at + 1).map(String::as_str), Some("device"));
+        // Exactly one occurrence, so a stale value cannot sneak in behind it.
+        assert_eq!(args.iter().filter(|a| *a == "-login-mode").count(), 1);
+    }
+
+    #[test]
+    fn login_mode_device_is_off_by_default() {
+        assert!(!LaunchOptions::default().login_mode_device);
+        let normalized = normalize_launch_options(LaunchOptions::default());
+        assert!(!normalized.login_mode_device);
+    }
+
+    /// The UI's checkbox binds to `settings.loginModeDevice`, and `POST
+    /// /api/settings` deserializes the same object. If the serde rename ever
+    /// drifts, the checkbox would silently stop persisting, so pin the wire
+    /// names here rather than trusting the derive.
+    #[test]
+    fn login_mode_device_round_trips_under_the_ui_key() {
+        let device = LaunchOptions {
+            login_mode_device: true,
+            ..populated_options()
+        };
+        let json = serde_json::to_value(&device).expect("serialize");
+        assert_eq!(
+            json.get("loginModeDevice").and_then(|v| v.as_bool()),
+            Some(true),
+            "serialized settings must expose loginModeDevice: {json}"
+        );
+        let back: LaunchOptions = serde_json::from_value(json).expect("deserialize");
+        assert!(back.login_mode_device);
+
+        // An older settings file has no such key at all; it must load as the
+        // browser default instead of failing or defaulting to device.
+        let legacy: LaunchOptions = serde_json::from_str("{\"username\":\"alice\"}")
+            .expect("a settings file without loginModeDevice must still load");
+        assert!(!legacy.login_mode_device);
     }
 
     #[test]
