@@ -60,6 +60,116 @@ async fn raw_request(addr: &str, request_line_and_headers: &str) -> (u16, String
 }
 
 #[tokio::test]
+async fn bootstrap_code_is_exchanged_for_a_httponly_session_cookie() {
+    let (_tmp, server) = start_server().await;
+    let addr = format!("127.0.0.1:{}", server.port);
+    let host = format!("localhost:{}", server.port);
+    let code = server.bootstrap.issue_code();
+
+    // Without a code there is no session: the API stays closed.
+    let (status, _) =
+        raw_request(&addr, &format!("GET /api/status HTTP/1.1\r\nHost: {host}")).await;
+    assert_eq!(status, 403);
+
+    // Redeem the code. The response must set an HttpOnly, SameSite=Strict cookie
+    // scoped to /api, and must not be cacheable.
+    let body = format!(r#"{{"code":"{code}"}}"#);
+    let (status, resp) = raw_request(
+        &addr,
+        &format!(
+            "POST /api/auth/exchange HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let lower = resp.to_ascii_lowercase();
+    assert!(lower.contains("set-cookie: zju_gui_session="), "{resp}");
+    assert!(lower.contains("httponly"), "{resp}");
+    assert!(lower.contains("samesite=strict"), "{resp}");
+    assert!(lower.contains("path=/api"), "{resp}");
+    assert!(lower.contains("cache-control: no-store"), "{resp}");
+
+    let cookie = resp
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .and_then(|l| l.split_once('='))
+        .map(|(_, rest)| rest.split(';').next().unwrap_or("").to_string())
+        .expect("Set-Cookie value");
+
+    // The cookie authenticates every /api route...
+    let (status, _) = raw_request(
+        &addr,
+        &format!("GET /api/status HTTP/1.1\r\nHost: {host}\r\nCookie: zju_gui_session={cookie}"),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // ...and the SSE stream, which is why it must not need `?token=`.
+    let (status, _) = raw_request(
+        &addr,
+        &format!("GET /api/events HTTP/1.1\r\nHost: {host}\r\nCookie: zju_gui_session={cookie}"),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // The code is single-use: a replay is rejected even from the right origin.
+    let (status, _) = raw_request(
+        &addr,
+        &format!(
+            "POST /api/auth/exchange HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert_eq!(status, 403);
+}
+
+#[tokio::test]
+async fn exchange_rejects_a_code_from_another_origin_or_with_a_hostile_host() {
+    let (_tmp, server) = start_server().await;
+    let addr = format!("127.0.0.1:{}", server.port);
+    let host = format!("localhost:{}", server.port);
+
+    // A valid code is worthless from a non-local Origin: this is the request a
+    // malicious page would make after guessing/stealing the URL.
+    let code = server.bootstrap.issue_code();
+    let body = format!(r#"{{"code":"{code}"}}"#);
+    let (status, _) = raw_request(
+        &addr,
+        &format!(
+            "POST /api/auth/exchange HTTP/1.1\r\nHost: {host}\r\nOrigin: https://evil.example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert_eq!(status, 403);
+
+    // DNS rebinding: the Host must be this listener.
+    let code = server.bootstrap.issue_code();
+    let body = format!(r#"{{"code":"{code}"}}"#);
+    let (status, _) = raw_request(
+        &addr,
+        &format!(
+            "POST /api/auth/exchange HTTP/1.1\r\nHost: evil.example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert_eq!(status, 403);
+
+    // An empty code never authenticates.
+    let (status, _) = raw_request(
+        &addr,
+        &format!(
+            "POST /api/auth/exchange HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{{\"code\":\"\"}}"
+        ),
+    )
+    .await;
+    assert_eq!(status, 403);
+}
+
+#[tokio::test]
 async fn api_requires_token_and_local_host() {
     let (_tmp, server) = start_server().await;
     let addr = format!("127.0.0.1:{}", server.port);
@@ -359,4 +469,104 @@ async fn auth_middleware_fails_closed_on_bypass_attempts() {
     )
     .await;
     assert_eq!(code, 403, "HTTP/1.0 without Host");
+}
+
+fn header_value<'a>(response: &'a str, name: &str) -> Option<&'a str> {
+    let head = response.split("\r\n\r\n").next().unwrap_or(response);
+    head.lines().skip(1).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case(name) {
+            Some(v.trim())
+        } else {
+            None
+        }
+    })
+}
+
+#[tokio::test]
+async fn security_headers_are_set_on_index_api_and_static() {
+    let (_tmp, server) = start_server().await;
+    let addr = format!("127.0.0.1:{}", server.port);
+    let host = format!("localhost:{}", server.port);
+    let token = &server.token;
+
+    // Index page headers.
+    let (code, text) = raw_request(&addr, &format!("GET / HTTP/1.1\r\nHost: {host}")).await;
+    assert_eq!(code, 200);
+    assert_eq!(header_value(&text, "Cache-Control"), Some("no-store"));
+    assert_eq!(
+        header_value(&text, "X-Content-Type-Options"),
+        Some("nosniff")
+    );
+    assert_eq!(header_value(&text, "X-Frame-Options"), Some("DENY"));
+    assert_eq!(header_value(&text, "Referrer-Policy"), Some("no-referrer"));
+    let csp = header_value(&text, "Content-Security-Policy").expect("CSP header missing");
+    assert!(csp.contains("default-src 'self'"), "{csp}");
+    assert!(csp.contains("object-src 'none'"), "{csp}");
+    assert!(csp.contains("base-uri 'none'"), "{csp}");
+    assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+
+    // Authenticated API headers.
+    let (code, text) = raw_request(
+        &addr,
+        &format!("GET /api/status HTTP/1.1\r\nHost: {host}\r\nX-Auth-Token: {token}"),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(header_value(&text, "Cache-Control"), Some("no-store"));
+    assert_eq!(
+        header_value(&text, "X-Content-Type-Options"),
+        Some("nosniff")
+    );
+
+    // Static asset headers.
+    let (code, text) = raw_request(
+        &addr,
+        &format!("GET /static/pico.min.css HTTP/1.1\r\nHost: {host}"),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(
+        header_value(&text, "X-Content-Type-Options"),
+        Some("nosniff")
+    );
+}
+
+#[tokio::test]
+async fn origin_header_rejects_cross_origin_requests() {
+    let (_tmp, server) = start_server().await;
+    let addr = format!("127.0.0.1:{}", server.port);
+    let host = format!("localhost:{}", server.port);
+    let token = &server.token;
+
+    // Matching local Origins are accepted.
+    for good_origin in [
+        format!("http://localhost:{}", server.port),
+        format!("http://127.0.0.1:{}", server.port),
+    ] {
+        let (code, _) = raw_request(
+            &addr,
+            &format!(
+                "GET /api/status HTTP/1.1\r\nHost: {host}\r\nOrigin: {good_origin}\r\nX-Auth-Token: {token}"
+            ),
+        )
+        .await;
+        assert_eq!(code, 200, "Origin {good_origin:?}");
+    }
+
+    // Cross-origin Origins are rejected even with a valid Host and token.
+    for bad_origin in [
+        "https://evil.example.com".to_string(),
+        format!("http://localhost:{}", server.port + 1),
+        "null".to_string(),
+    ] {
+        let (code, _) = raw_request(
+            &addr,
+            &format!(
+                "GET /api/status HTTP/1.1\r\nHost: {host}\r\nOrigin: {bad_origin}\r\nX-Auth-Token: {token}"
+            ),
+        )
+        .await;
+        assert_eq!(code, 403, "Origin {bad_origin:?}");
+    }
 }

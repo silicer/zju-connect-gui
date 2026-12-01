@@ -9,6 +9,7 @@
 //! appear.
 
 use crate::backend::proxy::{ProxyEvent, UiBridge};
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use tokio::sync::broadcast;
 
@@ -94,11 +95,12 @@ struct PendingState {
     /// from that point (avoids replaying stale modals on every reconnect).
     first_subscriber: bool,
     /// Events emitted while `first_subscriber` was still true.
-    events: Vec<SseEvent>,
+    events: VecDeque<SseEvent>,
 }
 
 pub struct WebUiBridge {
     tx: broadcast::Sender<SseEvent>,
+    pending_cap: usize,
     pending: Mutex<PendingState>,
 }
 
@@ -107,16 +109,19 @@ impl WebUiBridge {
         let (tx, _) = broadcast::channel(capacity);
         Self {
             tx,
+            pending_cap: capacity.min(PENDING_CAPACITY),
             pending: Mutex::new(PendingState {
                 first_subscriber: true,
-                events: Vec::new(),
+                events: VecDeque::new(),
             }),
         }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<SseEvent> {
+        // Hold `pending` while subscribing and replaying so an `emit_event`
+        // cannot interleave between `tx.subscribe()` and draining `pending`.
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let rx = self.tx.subscribe();
-        let mut pending = self.pending.lock().expect("bridge pending mutex poisoned");
         if pending.first_subscriber {
             pending.first_subscriber = false;
             for sse in pending.events.drain(..) {
@@ -130,17 +135,16 @@ impl WebUiBridge {
 impl UiBridge for WebUiBridge {
     fn emit_event(&self, event: ProxyEvent) {
         let sse = SseEvent::from_proxy_event(&event);
-        {
-            let mut pending = self.pending.lock().expect("bridge pending mutex poisoned");
-            if pending.first_subscriber {
-                if pending.events.len() >= PENDING_CAPACITY {
-                    pending.events.remove(0);
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.first_subscriber {
+            if self.pending_cap > 0 {
+                if pending.events.len() >= self.pending_cap {
+                    pending.events.pop_front();
                 }
-                pending.events.push(sse.clone());
+                pending.events.push_back(sse);
             }
+            return;
         }
-        // broadcast send fails only if there are no receivers – that's fine,
-        // no browser connected yet (the event is kept in `pending` for replay).
         let _ = self.tx.send(sse);
     }
 

@@ -165,8 +165,11 @@
           <!-- x-effect re-aligns the select after x-for rebuilds the options: the
                detected list arrives asynchronously, so a program loaded from
                settings has no matching <option> when the element initialises and
-               the display falls back to the first entry while the model is right. -->
-          <select x-model="eipBrowserChoice" x-effect="syncSelect($el, eipBrowserChoice)"
+               the display falls back to the first entry while the model is right.
+               `eipBrowserChoices` is passed explicitly because x-effect only
+               re-runs on reactive properties the expression *reads*; the detected
+               list is the property that changes when the options appear. -->
+          <select x-model="eipBrowserChoice" x-effect="syncSelect($el, eipBrowserChoice, eipBrowserChoices)"
             style="flex:1;min-width:0;font-size:0.85rem">
             <option value="">系统默认浏览器</option>
             <template x-for="b in eipBrowserChoices" :key="b.value">
@@ -214,6 +217,15 @@
         :disabled="openingEip"
         title="用设置的浏览器打开 EIP 门户"
         x-text="openingEip ? '正在打开...' : '打开 EIP'">打开 EIP</button>
+      <!-- The only way to quit on platforms without a tray (macOS), and a
+           convenience everywhere else: closing the tab leaves the GUI running. -->
+      <button
+        class="outline secondary"
+        @click="onQuit()"
+        :aria-busy="quitting"
+        :disabled="quitting"
+        title="停止代理并退出程序"
+        x-text="quitting ? '正在退出...' : '退出程序'">退出程序</button>
     </div>
   </div>
 
@@ -247,7 +259,7 @@
       </div>
       <div class="modal-actions">
         <button class="secondary" @click="onCancelModal()">取消</button>
-        <button @click="onSubmitInput()" :disabled="!modal.inputValue">确认</button>
+        <button @click="onSubmitInput()" :disabled="!modal.inputValue || modalSubmitting" :aria-busy="modalSubmitting">确认</button>
       </div>
     </div>
   </div>
@@ -271,37 +283,73 @@
       </div>
       <div class="modal-actions">
         <button class="secondary" @click="onCancelModal()">取消</button>
-        <button @click="onSubmitCaptcha()" :disabled="!captchaPoints.length">确认</button>
+        <button @click="onSubmitCaptcha()" :disabled="!captchaPoints.length || modalSubmitting" :aria-busy="modalSubmitting">确认</button>
       </div>
     </div>
   </div>
 </div>
 
 <script>
-// Per-launch auth token, embedded in the URL the app opens
-// (http://localhost:<port>/?token=...). All API calls must present it.
-// The URL token is stripped after first load; it is kept in localStorage so a
-// manual refresh / closed-tab reopen of the same page can still reach the API.
-const TOKEN_STORAGE_KEY = 'zju_gui_auth_token';
-let TOKEN = new URLSearchParams(window.location.search).get('token') || '';
-if (TOKEN) {
-  try { localStorage.setItem(TOKEN_STORAGE_KEY, TOKEN); } catch (_) {}
-} else {
-  try { TOKEN = localStorage.getItem(TOKEN_STORAGE_KEY) || ''; } catch (_) { TOKEN = ''; }
+// ── Session bootstrap ────────────────────────────────────────────────
+// The URL the app opens carries a ONE-TIME bootstrap code
+// (http://localhost:<port>/?code=...), not the session token. The page
+// exchanges it for an HttpOnly session cookie and strips the code from the
+// address bar. Nothing durable is kept in JavaScript: the credential is not
+// readable by scripts and never lands in localStorage, browser history, or a
+// session-restore file. A leaked URL is worth one wasted request.
+const SESSION_COOKIE_PATH = '/api';
+let BOOTSTRAP_CODE = new URLSearchParams(window.location.search).get('code') || '';
+// Set once the session is known to be dead: further requests would only 403.
+let AUTH_FAILED = false;
+const AUTH_HINT = '页面缺少访问凭据，请通过托盘图标或应用自动打开的链接访问';
+
+function stripSensitiveQuery() {
+  if (!history.replaceState) return;
+  const url = new URL(window.location.href);
+  url.searchParams.delete('code');
+  url.searchParams.delete('token');
+  history.replaceState(null, '', url.toString());
+}
+
+/// Exchange the bootstrap code for the session cookie. Returns true on success.
+async function exchangeBootstrapCode() {
+  if (!BOOTSTRAP_CODE) return false;
+  const code = BOOTSTRAP_CODE;
+  BOOTSTRAP_CODE = '';
+  try {
+    const r = await fetch('/api/auth/exchange', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({ code }),
+    });
+    return r.ok;
+  } catch (_) {
+    return false;
+  }
 }
 
 async function apiFetch(path, opts = {}) {
   const headers = Object.assign({}, opts.headers || {});
-  if (TOKEN) headers['X-Auth-Token'] = TOKEN;
-  const r = await fetch(path, Object.assign({}, opts, { headers }));
+  // Credentials ride in the HttpOnly cookie, which the browser attaches to
+  // same-origin requests; `credentials` must still be explicit or the cookie is
+  // dropped on some paths.
+  const r = await fetch(path, Object.assign({}, opts, { headers, credentials: 'same-origin' }));
   if (r.status === 403) {
-    try { localStorage.removeItem(TOKEN_STORAGE_KEY); } catch (_) {}
-    TOKEN = '';
-    const e = new Error('页面缺少访问令牌，请通过托盘图标或应用自动打开的链接访问');
+    AUTH_FAILED = true;
+    const e = new Error(AUTH_HINT);
     e.authFailed = true;
     throw e;
   }
   return r;
+}
+
+function parseSseData(e) {
+  try {
+    return JSON.parse(e.data);
+  } catch (_) {
+    return null;
+  }
 }
 
 // First guess for the very first paint, replaced by the authoritative answer from
@@ -329,8 +377,10 @@ document.addEventListener('alpine:init', () => {
     _logFlushTimer: null,
     _persistTimer: null,
     _sseStopped: false,
+    _settingsLoaded: false,
     _sseAuthChecked: false,
     _authFailed: false,
+    quitting: false,
     os: guessedPlatform,
     processProxySupported: guessedPlatform !== 'macos',
     defaultProcessProxyProcesses: fallbackProcessProxyProcesses,
@@ -412,26 +462,22 @@ document.addEventListener('alpine:init', () => {
       inputValue: '',
       captchaBase64: '',
     },
+    modalSubmitting: false,
     captchaPoints: [],
     captchaNaturalW: 0,
     captchaNaturalH: 0,
 
     async init() {
-      if (!TOKEN) {
-        this.statusMessage = '页面缺少访问令牌，请通过托盘图标或应用自动打开的链接访问';
-        // Every request would be rejected and the SSE stream would 403 forever;
-        // return instead of starting a retry loop nothing can satisfy.
-        this._authFailed = true;
-        this._sseStopped = true;
-        return;
-      } else if (history.replaceState) {
-        // Strip the token from the address bar / browser history as soon as
-        // it has been captured: it must not linger in history or in the URL
-        // shown on screen.
-        const url = new URL(window.location.href);
-        url.searchParams.delete('token');
-        history.replaceState(null, '', url.toString());
+      // Strip the code from the address bar before anything can fail: it must
+      // not survive in history or on screen even if the exchange below fails.
+      const hadQueryCredential = !!BOOTSTRAP_CODE;
+      stripSensitiveQuery();
+      if (BOOTSTRAP_CODE || hadQueryCredential) {
+        await exchangeBootstrapCode();
       }
+      // No code and no cookie (e.g. a bare http://localhost:<port>/ opened by
+      // hand): let one request decide. If the browser still holds a valid
+      // session cookie it succeeds, and only otherwise do we give up.
       try {
         const r = await apiFetch('/api/settings');
         if (r.ok) {
@@ -442,13 +488,20 @@ document.addEventListener('alpine:init', () => {
           // once here.
           this.processProxyProcessesText = (this.settings.proxybridgeProcesses || []).join('\n');
           this.eipBrowserArgsText = (this.settings.eipBrowserArgs || []).join('\n');
+          // Only now may the UI write settings back: `persistSettings()` posts
+          // the whole object, so a control touched before this point would push
+          // the empty initial model over the real store (and wipe the saved
+          // password).
+          this._settingsLoaded = true;
         }
       } catch (e) {
         if (e.authFailed) {
           this.statusMessage = e.message;
           this._authFailed = true;
-          // The API is unreachable with this token, so an SSE stream would only
-          // collect 403s: stop here instead of falling through to `connectSse()`.
+          this._sseStopped = true;
+          // The API rejects this browser's credentials, so an SSE stream would
+          // only collect 403s: stop here instead of falling through to
+          // `connectSse()`.
           return;
         }
       }
@@ -460,6 +513,7 @@ document.addEventListener('alpine:init', () => {
         if (e.authFailed) {
           this.statusMessage = e.message;
           this._authFailed = true;
+          this._sseStopped = true;
           return;
         }
       }
@@ -474,14 +528,25 @@ document.addEventListener('alpine:init', () => {
     },
 
     connectSse() {
-      // Set once the stream has been given up on (dead token, or too many
+      // Set once the stream has been given up on (dead session, or too many
       // reconnect failures). Starting another EventSource would only resume the
       // retry storm this flag exists to end.
       if (this._sseStopped) return;
-      const es = new EventSource('/api/events' + (TOKEN ? '?token=' + encodeURIComponent(TOKEN) : ''));
-      es.addEventListener('log', (e) => this.queueLog(JSON.parse(e.data).line));
+      // No `?token=`: EventSource is same-origin, so the HttpOnly session cookie
+      // authenticates the stream. The server still accepts `?token=` for
+      // scripted/CLI use, but the page must not put a credential in a URL.
+      if (this._es) {
+        try { this._es.close(); } catch (_) {}
+      }
+      const es = new EventSource('/api/events');
+      this._es = es;
+      es.addEventListener('log', (e) => {
+        const d = parseSseData(e);
+        if (d && typeof d.line === 'string') this.queueLog(d.line);
+      });
       es.addEventListener('state', (e) => {
-        const d = JSON.parse(e.data);
+        const d = parseSseData(e);
+        if (!d) return;
         this.status.running = d.running;
         this.status.ready = d.state === 'connected';
         this.status.state = d.state;
@@ -489,15 +554,29 @@ document.addEventListener('alpine:init', () => {
         else if (d.awaiting) this.statusMessage = '等待输入: ' + d.awaiting;
         else if (d.state === 'stopped' && !d.running) this.statusMessage = '';
         else if (d.state === 'connected') this.statusMessage = '';
+        else {
+          // A state event without a message overrides whatever the previous
+          // session said; keeping it would pin a stale "启动失败" banner to a
+          // running session.
+          this.statusMessage = '';
+        }
         // A stopped session cannot be running a per-process proxy failure worth
         // warning about; the server clears its copy and sends `process_proxy` too,
         // this just closes the window while that event is in flight.
         if (d.state === 'stopped' && !d.running) this.processProxyError = '';
+        if (d.state === 'stopped' || d.state === 'connected') {
+          this.modal.show = null;
+          this.modal.inputValue = '';
+          this.modal.captchaBase64 = '';
+          this.captchaPoints = [];
+        }
         this.starting = false;
         this.stopping = false;
       });
+      es.addEventListener('resync', () => this.refreshStatus());
       es.addEventListener('need_input', (e) => {
-        const d = JSON.parse(e.data);
+        const d = parseSseData(e);
+        if (!d) return;
         this.modal = {
           show: 'input', title: d.kind === 'sms' ? '短信验证码' : '输入需求',
           prompt: d.prompt, inputKind: d.kind, inputValue: '', captchaBase64: '',
@@ -505,13 +584,17 @@ document.addEventListener('alpine:init', () => {
         this.statusMessage = '';
       });
       es.addEventListener('need_captcha', (e) => {
-        const d = JSON.parse(e.data);
+        const d = parseSseData(e);
+        if (!d) return;
+        const sameImage = this.modal.show === 'captcha' && this.modal.captchaBase64 === d.base64;
         this.modal = {
           show: 'captcha', title: '图形验证码',
           prompt: '请在图片上按顺序点击对应位置，然后提交',
           inputKind: '', inputValue: '', captchaBase64: d.base64,
         };
-        this.captchaPoints = []; this.captchaNaturalW = 0; this.captchaNaturalH = 0;
+        if (!sameImage) {
+          this.captchaPoints = []; this.captchaNaturalW = 0; this.captchaNaturalH = 0;
+        }
         this.statusMessage = '';
       });
       // `proxy_error`, not `error`: `es.onerror` below receives the transport
@@ -519,7 +602,8 @@ document.addEventListener('alpine:init', () => {
       // JSON.parse(undefined) on every disconnect, and every real error counted
       // towards the "connection lost" threshold.
       es.addEventListener('proxy_error', (e) => {
-        const d = JSON.parse(e.data);
+        const d = parseSseData(e);
+        if (!d) return;
         this.statusMessage = d.message;
         this.starting = false; this.stopping = false;
       });
@@ -528,7 +612,8 @@ document.addEventListener('alpine:init', () => {
       // failed start stayed invisible until the page was reloaded, while traffic the
       // user believed was proxied went out directly.
       es.addEventListener('process_proxy', (e) => {
-        const d = JSON.parse(e.data);
+        const d = parseSseData(e);
+        if (!d) return;
         this.processProxyError = d.error || '';
       });
       es.onopen = () => {
@@ -541,22 +626,17 @@ document.addEventListener('alpine:init', () => {
         this.refreshStatus();
       };
       es.onerror = () => {
+        if (this._sseStopped) {
+          try { es.close(); } catch (_) {}
+          return;
+        }
         // A 403 from a stale token makes EventSource retry forever, and the retry
         // storm used to overwrite whatever the page was saying with "connection
         // lost".
         if (this._authFailed) return;
-        if (!TOKEN) {
-          // `apiFetch` cleared the token because the API rejected it; there is
-          // nothing to reconnect with, and the probe below could never succeed.
-          this._authFailed = true;
-          this._sseStopped = true;
-          try { es.close(); } catch (_) {}
-          this.statusMessage = '访问令牌已失效，请通过托盘图标或应用自动打开的链接重新访问';
-          this.starting = false; this.stopping = false;
-          return;
-        }
-        // Probe the API once per stream: if that is rejected too, the token is
-        // dead and there is nothing to wait for — close the stream and say so.
+        // Probe the API once per stream: if that is rejected too, the session is
+        // dead (expired by a relaunch, or the cookie was never set) and there is
+        // nothing to wait for — close the stream and say so.
         if (!this._sseAuthChecked) {
           this._sseAuthChecked = true;
           this.probeAuth(es);
@@ -578,10 +658,10 @@ document.addEventListener('alpine:init', () => {
       try {
         const r = await apiFetch('/api/status');
         if (!r.ok) throw new Error('status ' + r.status);
-        // The API answered, so the token is fine; the stream will reconnect.
+        // The API answered, so the session is fine; the stream will reconnect.
       } catch (e) {
         if (!e.authFailed) {
-          // The API is unreachable too: the backend is gone, not the token. Count
+          // The API is unreachable too: the backend is gone, not the session. Count
           // this as a failure because `onopen` may never fire again.
           this.noteSseFailure(es);
           return;
@@ -631,6 +711,18 @@ document.addEventListener('alpine:init', () => {
       // An empty/absent value means the session is either not proxying by request or
       // proxying fine; only a non-empty string is a failure to surface.
       this.processProxyError = s.processProxyError || '';
+      if (!s.awaiting && this.modal.show) {
+        this.modal.show = null;
+        this.modal.inputValue = '';
+        this.modal.captchaBase64 = '';
+        this.captchaPoints = [];
+      }
+      if (this.status.state === 'stopped' || this.status.state === 'connected') {
+        this.starting = false;
+        this.stopping = false;
+      } else if (this.status.state === 'connecting') {
+        this.starting = false;
+      }
       if ((s.awaiting === 'sms' || s.awaiting === 'callback') &&
           (!this.modal.show || this.modal.inputKind !== s.awaiting)) {
         this.modal = {
@@ -641,10 +733,27 @@ document.addEventListener('alpine:init', () => {
         };
         this.statusMessage = '';
       }
+      const pendingCaptcha = s.pendingCaptchaBase64 ?? s.pending_captcha_base64;
+      if (s.awaiting === 'captcha' && pendingCaptcha &&
+          (this.modal.show !== 'captcha' || this.modal.captchaBase64 !== pendingCaptcha)) {
+        this.modal = {
+          show: 'captcha',
+          title: '图形验证码',
+          prompt: '请在图片上按顺序点击对应位置，然后提交',
+          inputKind: '', inputValue: '', captchaBase64: pendingCaptcha,
+        };
+        this.captchaPoints = [];
+        this.captchaNaturalW = 0;
+        this.captchaNaturalH = 0;
+        this.statusMessage = '';
+      }
     },
 
     queueLog(line) {
       this._pendingLogs.push(line);
+      if (this._pendingLogs.length > 1000) {
+        this._pendingLogs.splice(0, this._pendingLogs.length - 1000);
+      }
       if (!this._logFlushTimer) {
         // Batch SSE log bursts: debug dumps can emit many lines per second.
         // Flushing a few times per second avoids one Alpine re-render + layout
@@ -695,6 +804,9 @@ document.addEventListener('alpine:init', () => {
     /// Persist the whole settings object (there is no save button). Callers are
     /// best-effort: a failed save is reported in the log view, not the UI.
     async persistSettings() {
+      // The whole settings object is posted, so until `init()` has merged the
+      // server's copy this would write the empty initial model over the store.
+      if (!this._settingsLoaded) return;
       try {
         await apiFetch('/api/settings', {
           method: 'POST',
@@ -721,13 +833,23 @@ document.addEventListener('alpine:init', () => {
     /// a value that arrived before the option existed (the browser detected
     /// asynchronously) is left showing the first entry even though the model
     /// still holds the path.
-    syncSelect(el, value) {
+    /// The third parameter is never used: passing it is what makes `x-effect`
+    /// re-run when the detected list changes. Alpine tracks the reactive
+    /// properties an expression reads, and only the list can turn a previously
+    /// missing `<option>` into an existing one.
+    syncSelect(el, value, _choices) {
       const want = value || '';
-      if (el.value === want) return;
-      // Only assign when the option really exists, otherwise the browser resets
-      // the select to its first entry and the display is wrong again.
-      const has = Array.prototype.some.call(el.options, (o) => o.value === want);
-      if (has) el.value = want;
+      // The options may only land after this tick when `x-for` was just rebuilt,
+      // so re-align on the next tick as well as immediately.
+      const align = () => {
+        if (el.value === want) return;
+        // Only assign when the option really exists, otherwise the browser resets
+        // the select to its first entry and the display is wrong again.
+        const has = Array.prototype.some.call(el.options, (o) => o.value === want);
+        if (has) el.value = want;
+      };
+      align();
+      this.$nextTick(align);
     },
 
     async onStart() {
@@ -774,6 +896,32 @@ document.addEventListener('alpine:init', () => {
         }
       }
       catch (e) { this.statusMessage = '停止失败：' + e.message; this.stopping = false; }
+    },
+
+    async onQuit() {
+      if (this.quitting) return;
+      // The proxy is torn down by the backend's shutdown path; asking for the
+      // quit is enough. Confirm first: a stray click otherwise kills a session
+      // that took a captcha and an SMS code to establish.
+      if (!window.confirm('退出程序将断开当前连接，确定吗？')) return;
+      this.quitting = true; this.statusMessage = '正在退出...';
+      try {
+        const r = await apiFetch('/api/quit', { method: 'POST' });
+        if (!r.ok) {
+          this.statusMessage = '退出失败：' + r.status;
+          this.quitting = false;
+          return;
+        }
+        this._sseStopped = true;
+        if (this._es) {
+          try { this._es.close(); } catch (_) {}
+          this._es = null;
+        }
+        this.statusMessage = '程序已退出，可以关闭此页面';
+      } catch (e) {
+        this.statusMessage = '退出失败：' + e.message;
+        this.quitting = false;
+      }
     },
 
     async refreshBrowsers() {
@@ -837,7 +985,8 @@ document.addEventListener('alpine:init', () => {
     },
 
     async onSubmitInput() {
-      if (!this.modal.inputValue) return;
+      if (!this.modal.inputValue || this.modalSubmitting) return;
+      this.modalSubmitting = true;
       try {
         const r = await apiFetch('/api/submit-input', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ value: this.modal.inputValue, kind: this.modal.inputKind }) });
         if (!r.ok) {
@@ -846,9 +995,15 @@ document.addEventListener('alpine:init', () => {
         }
         this.modal.show = null; this.modal.inputValue = '';
       } catch (e) { this.statusMessage = '提交失败：' + e.message; }
+      finally { this.modalSubmitting = false; }
     },
 
-    onCancelModal() { this.modal.show = null; this.captchaPoints = []; },
+    onCancelModal() {
+      this.modal.show = null;
+      this.modal.inputValue = '';
+      this.modal.captchaBase64 = '';
+      this.captchaPoints = [];
+    },
 
     onCaptchaClick(event) {
       const container = this.$refs.captchaContainer, img = this.$refs.captchaImg;
@@ -859,9 +1014,13 @@ document.addEventListener('alpine:init', () => {
       // backend then sends to the login form.
       const imgRect = img.getBoundingClientRect();
       const containerRect = container.getBoundingClientRect();
-      if (!imgRect.width || !imgRect.height || !this.captchaNaturalW || !this.captchaNaturalH) return;
+      const natW = this.captchaNaturalW || img.naturalWidth;
+      const natH = this.captchaNaturalH || img.naturalHeight;
+      if (!imgRect.width || !imgRect.height || !natW || !natH) return;
+      this.captchaNaturalW = natW;
+      this.captchaNaturalH = natH;
       const clickX = event.clientX - containerRect.left, clickY = event.clientY - containerRect.top;
-      const scaleX = this.captchaNaturalW / imgRect.width, scaleY = this.captchaNaturalH / imgRect.height;
+      const scaleX = natW / imgRect.width, scaleY = natH / imgRect.height;
       const naturalX = Math.round((event.clientX - imgRect.left) * scaleX);
       const naturalY = Math.round((event.clientY - imgRect.top) * scaleY);
       if (!Number.isFinite(naturalX) || !Number.isFinite(naturalY)) return;
@@ -874,7 +1033,8 @@ document.addEventListener('alpine:init', () => {
     },
 
     async onSubmitCaptcha() {
-      if (!this.captchaPoints.length) return;
+      if (!this.captchaPoints.length || this.modalSubmitting) return;
+      this.modalSubmitting = true;
       const coords = this.captchaPoints.map(p => [p.nx, p.ny]);
       try {
         const r = await apiFetch('/api/submit-input', { method: 'POST', headers: {'Content-Type':'application/json'},
@@ -883,8 +1043,9 @@ document.addEventListener('alpine:init', () => {
           this.statusMessage = '提交失败：' + (await r.text());
           return;
         }
-        this.modal.show = null; this.captchaPoints = [];
+        this.modal.show = null; this.modal.captchaBase64 = ''; this.captchaPoints = [];
       } catch (e) { this.statusMessage = '提交失败：' + e.message; }
+      finally { this.modalSubmitting = false; }
     },
   }));
 });

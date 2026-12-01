@@ -1,9 +1,11 @@
 //! Axum web server: router construction, port binding, SSE streaming.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{TcpListener, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
 use axum::http::{header, StatusCode};
@@ -24,16 +26,72 @@ use crate::web::handlers::{self, AppState};
 
 const PORT_FILE: &str = "web_port.txt";
 const DEFAULT_PORT: u16 = 19823;
+const SESSION_COOKIE_NAME: &str = "zju_gui_session";
+const BOOTSTRAP_CODE_TTL: Duration = Duration::from_secs(60);
+const MAX_BOOTSTRAP_CODES: usize = 64;
+
+/// Mints short-lived, single-use bootstrap codes that the browser exchanges at
+/// `POST /api/auth/exchange` for an `HttpOnly; SameSite=Strict; Path=/api`
+/// session cookie. Passing a one-time code instead of the session token in the
+/// browser launch URL prevents a local process reading `/proc/<pid>/cmdline` or
+/// browser history from replaying the long-lived session credential.
+#[derive(Clone, Default)]
+pub struct BootstrapIssuer {
+    codes: Arc<Mutex<HashMap<String, Instant>>>,
+}
+
+impl BootstrapIssuer {
+    pub fn issue_code(&self) -> String {
+        let code = generate_token();
+        let now = Instant::now();
+        let mut guard = self.codes.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, issued| now.saturating_duration_since(*issued) < BOOTSTRAP_CODE_TTL);
+        if guard.len() >= MAX_BOOTSTRAP_CODES {
+            if let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, issued)| *issued)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest);
+            }
+        }
+        guard.insert(code.clone(), now);
+        code
+    }
+
+    fn consume_code(&self, candidate: &str) -> bool {
+        if candidate.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let mut guard = self.codes.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, issued| now.saturating_duration_since(*issued) < BOOTSTRAP_CODE_TTL);
+        let matched = guard
+            .keys()
+            .find(|k| constant_time_eq(k.as_bytes(), candidate.as_bytes()))
+            .cloned();
+        match matched {
+            Some(key) => guard.remove(&key).is_some(),
+            None => false,
+        }
+    }
+}
 
 /// Handle bundle returned by [`run`].
 pub struct RunningServer {
     pub port: u16,
-    /// Per-launch auth token embedded in the UI URL; not persisted server-side.
-    /// The web UI may keep the current launch token in browser localStorage to
-    /// allow refreshing / reopening the page without the query-string token.
+    /// Per-launch session token (also accepted via `HttpOnly` cookie set by
+    /// `POST /api/auth/exchange` and via `X-Auth-Token` header for tests/CLI).
     pub token: String,
+    /// Mints one-time bootstrap codes for opening the web UI in a browser.
+    pub bootstrap: BootstrapIssuer,
     /// Elevation requests coming in from the web UI.
     pub elevate_rx: mpsc::Receiver<Vec<String>>,
+    /// Single-flight flag cleared by `main.rs` only after `relaunch_self_elevated`
+    /// returns, covering the entire UAC / pkexec prompt lifetime.
+    pub elevation_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    /// Fires when the user clicks "退出" in the web UI (`POST /api/quit`).
+    pub quit_rx: tokio::sync::oneshot::Receiver<()>,
     pub handle: tokio::task::JoinHandle<()>,
 }
 
@@ -51,6 +109,9 @@ pub async fn run(
     // request while one is already queued), so a scripted caller cannot stack
     // up a queue of UAC prompts.
     let (elevate_tx, elevate_rx) = mpsc::channel::<Vec<String>>(1);
+    let (quit_tx, quit_rx) = tokio::sync::oneshot::channel();
+    let elevation_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bootstrap = BootstrapIssuer::default();
 
     let state = AppState {
         manager: manager.clone(),
@@ -59,6 +120,9 @@ pub async fn run(
         port,
         auth_token: token.clone(),
         elevate_tx,
+        elevation_in_flight: elevation_in_flight.clone(),
+        bootstrap: bootstrap.clone(),
+        quit_tx: Arc::new(Mutex::new(Some(quit_tx))),
         dialog_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
 
@@ -74,7 +138,10 @@ pub async fn run(
     Ok(RunningServer {
         port,
         token,
+        bootstrap,
         elevate_rx,
+        elevation_in_flight,
+        quit_rx,
         handle,
     })
 }
@@ -124,8 +191,20 @@ fn generate_token() -> String {
 /// Persist the port so the next launch can re-use it.
 pub async fn persist_port(app_dir: &Path, port: u16) {
     let port_file = app_dir.join(PORT_FILE);
-    if let Err(err) = tokio::fs::write(&port_file, port.to_string()).await {
-        log::warn!("failed to persist port to {}: {err}", port_file.display());
+    let payload = port.to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::backend::fs_util::write_private_for_user(&port_file, payload.as_bytes())
+            .map_err(|err| (port_file, err))
+    })
+    .await;
+    match res {
+        Ok(Ok(())) => {}
+        Ok(Err((port_file, err))) => {
+            log::warn!("failed to persist port to {}: {err}", port_file.display());
+        }
+        Err(err) => {
+            log::warn!("failed to join persist_port task: {err}");
+        }
     }
 }
 
@@ -149,11 +228,14 @@ fn build_router(state: AppState) -> Router {
             post(handlers::select_browser_file),
         )
         .route("/api/open-eip", post(handlers::open_eip_now))
+        .route("/api/quit", post(handlers::quit_app))
         .route("/api/events", get(move || sse_handler(State(sse_state))))
-        // Token + Host gate for everything above; the page itself and its
-        // static assets stay public (they contain no secrets — the token only
-        // ever lives in the URL / request headers).
+        // Session (HttpOnly cookie or X-Auth-Token) + Host/Origin gate for
+        // everything above.
         .route_layer(middleware::from_fn_with_state(auth_state, require_auth))
+        // One-time bootstrap code → HttpOnly session cookie exchange (still
+        // Host/Origin checked inside `exchange_bootstrap_code`).
+        .route("/api/auth/exchange", post(exchange_bootstrap_code))
         // Static assets
         .route("/", get(serve_index))
         .route("/static/{*path}", get(serve_static))
@@ -179,41 +261,168 @@ async fn require_auth(State(state): State<AppState>, req: Request, next: Next) -
         .headers()
         .get(header::HOST)
         .and_then(|v| v.to_str().ok());
+    let Ok(origin) = single_origin(req.headers()) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if !is_allowed_fetch_site(req.headers()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let presented = req
         .headers()
         .get("x-auth-token")
         .and_then(|v| v.to_str().ok())
+        .or_else(|| matching_cookie_value(req.headers(), SESSION_COOKIE_NAME, &state.auth_token))
         .or_else(|| {
-            // EventSource cannot set headers, so the SSE stream accepts the
-            // token as `?token=`. Every other endpoint requires the header: a
-            // leaked `?token=` URL (history, devtools, screen share) must not
-            // be able to drive state-changing requests.
             if req.uri().path() == "/api/events" {
                 req.uri().query().and_then(token_from_query)
             } else {
                 None
             }
         });
-    if !is_authorized(host, presented, state.port, &state.auth_token) {
+    if !is_authorized(host, origin, presented, state.port, &state.auth_token) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    next.run(req).await
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    response
 }
 
-fn is_authorized(
-    host: Option<&str>,
-    presented_token: Option<&str>,
-    expected_port: u16,
-    expected_token: &str,
-) -> bool {
-    // RFC 9110 §7.2: the Host field value is case-insensitive.
+#[derive(serde::Deserialize)]
+struct ExchangeRequest {
+    code: String,
+}
+
+/// Exchange a one-time bootstrap code (from `/?code=...`) for an `HttpOnly`,
+/// `SameSite=Strict`, `Path=/api` session cookie.
+async fn exchange_bootstrap_code(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    axum::Json(req): axum::Json<ExchangeRequest>,
+) -> Response {
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    let Ok(origin) = single_origin(&headers) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if !is_allowed_fetch_site(&headers)
+        || !is_local_host_and_origin(host, origin, state.port)
+        || !state.bootstrap.consume_code(&req.code)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let cookie = format!(
+        "{SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/api",
+        state.auth_token
+    );
+    let mut response = StatusCode::OK.into_response();
+    if let Ok(val) = header::HeaderValue::from_str(&cookie) {
+        response.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+fn single_origin(headers: &axum::http::HeaderMap) -> Result<Option<&str>, ()> {
+    let mut iter = headers.get_all(header::ORIGIN).iter();
+    let Some(first) = iter.next() else {
+        return Ok(None);
+    };
+    if iter.next().is_some() {
+        return Err(());
+    }
+    first.to_str().map(Some).map_err(|_| ())
+}
+
+fn is_allowed_fetch_site(headers: &axum::http::HeaderMap) -> bool {
+    let mut iter = headers.get_all("sec-fetch-site").iter();
+    let Some(first) = iter.next() else {
+        return true;
+    };
+    if iter.next().is_some() {
+        return false;
+    }
+    first
+        .to_str()
+        .is_ok_and(|v| v.eq_ignore_ascii_case("same-origin"))
+}
+
+/// Scan every cookie with the given `name` so a shadowing cookie set by another
+/// localhost port on a more specific path cannot permanently lock out the valid
+/// session cookie.
+fn matching_cookie_value<'a>(
+    headers: &'a axum::http::HeaderMap,
+    name: &str,
+    expected: &str,
+) -> Option<&'a str> {
+    for raw in headers.get_all(header::COOKIE) {
+        let Ok(s) = raw.to_str() else { continue };
+        for part in s.split(';') {
+            let trimmed = part.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim() == name {
+                    let candidate = v.trim();
+                    if constant_time_eq(candidate.as_bytes(), expected.as_bytes()) {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_local_host_and_origin(host: Option<&str>, origin: Option<&str>, expected_port: u16) -> bool {
     let host_ok = matches!(
         host,
         Some(h)
             if h.eq_ignore_ascii_case(&format!("localhost:{expected_port}"))
                 || h.eq_ignore_ascii_case(&format!("127.0.0.1:{expected_port}"))
     );
-    host_ok && presented_token == Some(expected_token)
+    let origin_ok = match origin {
+        None => true,
+        Some(o) => {
+            o.eq_ignore_ascii_case(&format!("http://localhost:{expected_port}"))
+                || o.eq_ignore_ascii_case(&format!("http://127.0.0.1:{expected_port}"))
+        }
+    };
+    host_ok && origin_ok
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= std::hint::black_box(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn is_authorized(
+    host: Option<&str>,
+    origin: Option<&str>,
+    presented_token: Option<&str>,
+    expected_port: u16,
+    expected_token: &str,
+) -> bool {
+    let token_ok = presented_token
+        .is_some_and(|presented| constant_time_eq(presented.as_bytes(), expected_token.as_bytes()));
+    is_local_host_and_origin(host, origin, expected_port) && token_ok
 }
 
 fn token_from_query(query: &str) -> Option<&str> {
@@ -230,7 +439,9 @@ async fn sse_handler(
         Ok(sse) => Some(Ok(Event::default().event(sse.event_type).data(sse.data))),
         Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => {
             log::warn!("SSE client lagged by {n} messages");
-            None
+            Some(Ok(Event::default()
+                .event("resync")
+                .data(format!("{{\"lagged\":{n}}}"))))
         }
     });
 
@@ -240,7 +451,19 @@ async fn sse_handler(
 // ── Static assets ─────────────────────────────────────────────────────
 
 async fn serve_index() -> impl axum::response::IntoResponse {
-    axum::response::Html(crate::web::assets::INDEX_HTML)
+    (
+        [
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        axum::response::Html(crate::web::assets::INDEX_HTML),
+    )
 }
 
 async fn serve_static(
@@ -255,6 +478,7 @@ async fn serve_static(
     axum::response::Response::builder()
         .header("Content-Type", content_type)
         .header("Cache-Control", "public, max-age=86400")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(axum::body::Body::from(content))
         .unwrap()
 }
@@ -283,19 +507,37 @@ mod tests {
         let token = "t0k3n";
         assert!(is_authorized(
             Some("localhost:19823"),
+            None,
             Some(token),
             port,
             token
         ));
         assert!(is_authorized(
             Some("127.0.0.1:19823"),
+            Some("http://127.0.0.1:19823"),
             Some(token),
             port,
             token
         ));
-        // Host is case-insensitive per RFC 9110.
+        // Host and Origin are case-insensitive per RFC 9110.
         assert!(is_authorized(
             Some("LOCALHOST:19823"),
+            Some("http://LOCALHOST:19823"),
+            Some(token),
+            port,
+            token
+        ));
+        // Cross-origin Origin header must be rejected.
+        assert!(!is_authorized(
+            Some("localhost:19823"),
+            Some("https://evil.example.com"),
+            Some(token),
+            port,
+            token
+        ));
+        assert!(!is_authorized(
+            Some("localhost:19823"),
+            Some("http://localhost:19824"),
             Some(token),
             port,
             token
@@ -303,6 +545,7 @@ mod tests {
         // DNS rebinding: attacker-controlled origin in Host.
         assert!(!is_authorized(
             Some("evil.example.com"),
+            None,
             Some(token),
             port,
             token
@@ -310,11 +553,18 @@ mod tests {
         // Wrong / missing token.
         assert!(!is_authorized(
             Some("localhost:19823"),
+            None,
             Some("wrong"),
             port,
             token
         ));
-        assert!(!is_authorized(Some("localhost:19823"), None, port, token));
-        assert!(!is_authorized(None, Some(token), port, token));
+        assert!(!is_authorized(
+            Some("localhost:19823"),
+            None,
+            None,
+            port,
+            token
+        ));
+        assert!(!is_authorized(None, None, Some(token), port, token));
     }
 }

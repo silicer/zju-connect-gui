@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::backend::browser_detect::{self, DetectedBrowser};
-use crate::backend::launch_options::{normalize_launch_options, LaunchOptions};
+use crate::backend::launch_options::LaunchOptions;
 use crate::backend::proxy::ProxyManager;
-use crate::backend::settings_store::UserSettingsStore;
+use crate::backend::settings_store::{prepare_options, UserSettingsStore};
 
 /// Shared application state passed to every handler via axum `State`.
 #[derive(Clone)]
@@ -27,6 +27,13 @@ pub struct AppState {
     /// Elevation requests from the web UI, consumed by the main event loop.
     /// Capacity-1 channel: requests are single-flight.
     pub elevate_tx: mpsc::Sender<Vec<String>>,
+    /// True while an elevation attempt is queued or showing a UAC prompt.
+    pub elevation_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    /// One-time bootstrap codes exchangeable for an HttpOnly session cookie.
+    pub bootstrap: crate::web::server::BootstrapIssuer,
+    /// Signals the main loop to perform graceful shutdown (for platforms/states
+    /// without a system tray, such as macOS and elevated Linux).
+    pub quit_tx: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     /// Serializes the native file-picker dialog: only one dialog may be open
     /// at a time (a second concurrent request is rejected with 409).
     pub dialog_lock: Arc<tokio::sync::Mutex<()>>,
@@ -47,16 +54,30 @@ pub async fn get_settings(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 /// Saves settings and returns the normalized result.
+///
+/// `LaunchOptions` is `#[serde(default)]`, so a partial payload deserializes
+/// missing fields to empty strings/false — and this handler writes the whole
+/// object back. A client that posts only the fields it changed would therefore
+/// wipe the stored password (and every other omitted field). Treat an empty
+/// password in the request as "keep the stored one": the UI always sends the
+/// value it loaded, so a deliberate clear would be indistinguishable from an
+/// omission and is not a case worth supporting.
 pub async fn save_settings(
     State(state): State<AppState>,
     Json(raw): Json<LaunchOptions>,
 ) -> impl IntoResponse {
-    let normalized = normalize_launch_options(raw);
-    if let Err(err) = state.settings.save(normalized.clone()) {
+    let mut prepared = prepare_options(raw);
+    if prepared.password.is_empty() {
+        match state.settings.load() {
+            Ok(stored) => prepared.password = stored.password,
+            Err(err) => log::warn!("save_settings: settings load: {err}"),
+        }
+    }
+    if let Err(err) = state.settings.save(prepared.clone()) {
         log::error!("save_settings: {err}");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    Json(normalized).into_response()
+    Json(prepared).into_response()
 }
 
 // ── Proxy control ─────────────────────────────────────────────────────
@@ -73,12 +94,16 @@ pub async fn start_proxy(
     Json(req): Json<StartRequest>,
 ) -> impl IntoResponse {
     let options = match req.options {
-        Some(opts) => normalize_launch_options(opts),
+        Some(opts) => prepare_options(opts),
         None => match state.settings.load() {
             Ok(opts) => opts,
             Err(err) => {
                 log::error!("start_proxy: settings load: {err}");
-                return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "读取设置失败，请查看日志".to_string(),
+                )
+                    .into_response();
             }
         },
     };
@@ -95,7 +120,6 @@ pub async fn start_proxy(
     match state.manager.start(options) {
         Ok(()) => StatusCode::OK.into_response(),
         Err(err) => {
-            let msg = err.to_string();
             let code = match &err {
                 crate::backend::proxy::StartError::AlreadyRunning => StatusCode::CONFLICT,
                 crate::backend::proxy::StartError::SessionStopped => StatusCode::CONFLICT,
@@ -105,9 +129,26 @@ pub async fn start_proxy(
                 }
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
-            (code, msg).into_response()
+            if code == StatusCode::INTERNAL_SERVER_ERROR {
+                log::error!("start_proxy: {err}");
+                (code, "启动失败，请查看日志".to_string()).into_response()
+            } else {
+                (code, err.to_string()).into_response()
+            }
         }
     }
+}
+
+pub async fn quit_app(State(state): State<AppState>) -> impl IntoResponse {
+    if let Some(tx) = state
+        .quit_tx
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        let _ = tx.send(());
+    }
+    StatusCode::OK.into_response()
 }
 
 pub async fn stop_proxy(State(state): State<AppState>) -> impl IntoResponse {
@@ -115,7 +156,11 @@ pub async fn stop_proxy(State(state): State<AppState>) -> impl IntoResponse {
         Ok(()) => StatusCode::OK.into_response(),
         Err(err) => {
             log::error!("stop_proxy: {err}");
-            (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "停止失败，请查看日志".to_string(),
+            )
+                .into_response()
         }
     }
 }
@@ -132,24 +177,55 @@ pub async fn elevate(
     State(state): State<AppState>,
     Json(req): Json<ElevateRequest>,
 ) -> impl IntoResponse {
-    let options = normalize_launch_options(req.options);
+    let options = prepare_options(req.options);
+    if let Err(err) = options.validate() {
+        return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
+    }
+
+    use std::sync::atomic::Ordering;
+    if state
+        .elevation_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return (
+            StatusCode::CONFLICT,
+            "已有提权请求正在处理中，请稍候".to_string(),
+        )
+            .into_response();
+    }
 
     if let Err(err) = state.settings.save(options) {
+        state.elevation_in_flight.store(false, Ordering::Release);
         log::error!("elevate: settings save: {err}");
-        return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "保存设置失败，请查看日志".to_string(),
+        )
+            .into_response();
     }
 
     use crate::backend::relaunch_args::build_elevated_relaunch_args;
     let parent_pid = std::process::id();
     let args = build_elevated_relaunch_args(parent_pid);
 
-    // The main event loop consumes this and performs the elevated relaunch. It
-    // keeps listening afterwards, so a failed relaunch (UAC denied / platform
-    // unsupported) can simply be retried from the UI. try_send: while a request
-    // is already queued, additional clicks are dropped (single-flight).
-    let _ = state.elevate_tx.try_send(args);
-
-    StatusCode::OK.into_response()
+    match state.elevate_tx.try_send(args) {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(mpsc::error::TrySendError::Full(_)) => (
+            StatusCode::CONFLICT,
+            "已有提权请求正在处理中，请稍候".to_string(),
+        )
+            .into_response(),
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            state.elevation_in_flight.store(false, Ordering::Release);
+            log::error!("elevate: elevation channel closed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "提权通道不可用，请重启应用后重试".to_string(),
+            )
+                .into_response()
+        }
+    }
 }
 
 // ── Interactive input ─────────────────────────────────────────────────
@@ -194,6 +270,8 @@ pub struct StatusSnapshot {
     /// that is the case. Without this the UI only showed "connected" and whatever
     /// the user believed was proxied went out directly.
     pub process_proxy_error: Option<String>,
+    /// Pending graphical captcha image (base64-encoded PNG) if awaiting captcha input.
+    pub pending_captcha_base64: Option<String>,
 }
 
 pub async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
@@ -216,6 +294,7 @@ pub async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
         default_process_proxy_processes:
             crate::backend::launch_options::default_process_proxy_processes(),
         process_proxy_error: snap.process_proxy_error,
+        pending_captcha_base64: state.manager.pending_captcha_base64(),
     })
     .into_response()
 }
@@ -249,19 +328,38 @@ pub struct SelectBrowserResponse {
 /// The dialog must be opened by this process (browsers hide real paths from
 /// web pages), and only one can be open at a time.
 pub async fn select_browser_file(State(state): State<AppState>) -> impl IntoResponse {
-    let Ok(_guard) = state.dialog_lock.try_lock() else {
+    let Ok(guard) = state.dialog_lock.clone().try_lock_owned() else {
         return (
             StatusCode::CONFLICT,
             "已有文件选择对话框打开，请先处理".to_string(),
         )
             .into_response();
     };
-    let path = tokio::task::spawn_blocking(browser_detect::pick_browser_file_dialog)
-        .await
-        .unwrap_or_else(|err| Err(format!("文件对话框任务失败: {err}")));
-    match path {
-        Ok(path) => Json(SelectBrowserResponse { path }).into_response(),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+    // Move the owned mutex guard into the blocking task so disconnecting the
+    // HTTP request does not release the lock while the native dialog is open.
+    let result = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        browser_detect::pick_browser_file_dialog()
+    })
+    .await;
+    match result {
+        Ok(Ok(path)) => Json(SelectBrowserResponse { path }).into_response(),
+        Ok(Err(err)) => {
+            log::error!("select_browser_file: dialog failed: {err}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "打开文件选择对话框失败，请查看日志".to_string(),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            log::error!("select_browser_file: blocking task failed: {err}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "文件选择对话框任务异常退出".to_string(),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -282,18 +380,39 @@ pub async fn open_eip_now(
     body: Option<Json<OpenEipRequest>>,
 ) -> impl IntoResponse {
     let options = match body.and_then(|Json(req)| req.options) {
-        Some(opts) => normalize_launch_options(opts),
+        Some(opts) => prepare_options(opts),
         None => match state.settings.load() {
             Ok(opts) => opts,
             Err(err) => {
                 log::error!("open_eip_now: settings load: {err}");
-                return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "读取设置失败，请查看日志".to_string(),
+                )
+                    .into_response();
             }
         },
     };
-    match state.manager.open_eip_manual(&options) {
-        Ok(()) => StatusCode::OK.into_response(),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    let manager = state.manager.clone();
+    let res = tokio::task::spawn_blocking(move || manager.open_eip_manual(&options)).await;
+    match res {
+        Ok(Ok(())) => StatusCode::OK.into_response(),
+        Ok(Err(err)) => {
+            log::warn!("open_eip_now: {err}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "打开 EIP 失败，请检查浏览器配置或查看日志".to_string(),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            log::error!("open_eip_now: blocking task failed: {err}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "打开 EIP 任务异常退出".to_string(),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -315,6 +434,7 @@ mod tests {
             process_proxy_supported: true,
             default_process_proxy_processes: vec!["xfreerdp".to_string()],
             process_proxy_error: Some("WinDivert64.sys is missing".to_string()),
+            pending_captcha_base64: Some("iVBORw0KGgo=".to_string()),
         };
         let json = serde_json::to_value(&snapshot).expect("snapshot must serialise");
         let object = json.as_object().expect("snapshot is an object");
@@ -326,6 +446,7 @@ mod tests {
             "processProxySupported",
             "defaultProcessProxyProcesses",
             "processProxyError",
+            "pendingCaptchaBase64",
         ] {
             assert!(object.contains_key(key), "missing key {key} in {json}");
         }

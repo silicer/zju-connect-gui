@@ -1,4 +1,4 @@
-//! Tray-icon-based controller used on Windows and macOS.
+//! Tray-icon-based controller used on Windows.
 //!
 //! On Windows, `tray-icon` requires an active Win32 message pump on the
 //! thread that creates the icon. This module spawns a dedicated thread that
@@ -25,48 +25,64 @@ pub struct TrayController {
 
 impl TrayController {
     /// Spawn a background thread that creates the tray icon and runs the
-    /// Win32 / Cocoa message pump.  Returns a oneshot receiver that fires
+    /// Win32 message pump. Returns a oneshot receiver that fires
     /// when the user selects "退出".
-    pub fn new(port: u16, token: &str) -> Result<(Self, oneshot::Receiver<()>), TrayError> {
+    pub fn new(
+        port: u16,
+        bootstrap: zju_connect_gui::web::server::BootstrapIssuer,
+    ) -> Result<(Self, oneshot::Receiver<()>), TrayError> {
         let (quit_tx, quit_rx) = oneshot::channel();
         let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), TrayError>>(1);
 
         // Decode the icon once, then move into the thread.
         let icon = build_icon()?;
-        let token = token.to_string();
 
         let thread_handle = thread::spawn(move || {
             let menu = Menu::new();
             let open_item = MenuItem::new("打开网页", true, None);
             let quit_item = MenuItem::new("退出", true, None);
-            menu.append_items(&[&open_item, &quit_item])
-                .expect("append tray menu items");
+            if let Err(err) = menu.append_items(&[&open_item, &quit_item]) {
+                let _ = init_tx.send(Err(TrayError::Build(format!(
+                    "append tray menu items: {err}"
+                ))));
+                return;
+            }
             let open_id = open_item.id().clone();
             let quit_id = quit_item.id().clone();
 
-            #[cfg(target_os = "windows")]
             pump_windows_messages(); // prime the message pump before icon creation
 
-            let _tray_icon = TrayIconBuilder::new()
+            let _tray_icon = match TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
                 .with_tooltip(format!("ZJU Connect - http://localhost:{port}"))
                 .with_icon(icon)
                 .with_menu_on_left_click(false)
                 .build()
-                .expect("create tray icon");
+            {
+                Ok(tray) => tray,
+                Err(err) => {
+                    let _ = init_tx.send(Err(TrayError::Build(format!("create tray icon: {err}"))));
+                    return;
+                }
+            };
+            let _ = init_tx.send(Ok(()));
 
             let mut quit_tx = Some(quit_tx);
 
             loop {
-                // Stop signal
-                if stop_rx.try_recv().is_ok() {
+                // Stop signal (also exit if the sender was dropped)
+                if matches!(
+                    stop_rx.try_recv(),
+                    Ok(()) | Err(mpsc::TryRecvError::Disconnected)
+                ) {
                     break;
                 }
 
                 // ── Menu events ──────────────────────────────
                 while let Ok(event) = MenuEvent::receiver().try_recv() {
                     if event.id == open_id {
-                        open_web_ui(port, &token);
+                        open_web_ui(port, &bootstrap);
                     } else if event.id == quit_id {
                         if let Some(tx) = quit_tx.take() {
                             let _ = tx.send(());
@@ -77,48 +93,59 @@ impl TrayController {
 
                 // ── Tray icon click events ──────────────────
                 while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-                    match event {
-                        TrayIconEvent::Click {
-                            button: MouseButton::Left,
-                            button_state: MouseButtonState::Up,
-                            ..
-                        }
-                        | TrayIconEvent::DoubleClick {
-                            button: MouseButton::Left,
-                            ..
-                        } => {
-                            open_web_ui(port, &token);
-                        }
-                        _ => {}
+                    // Left-button release only. `DoubleClick` is deliberately not
+                    // treated as an open: a double click emits a Click pair plus a
+                    // DoubleClick, so folding them together opened the UI three
+                    // times in a row and three browser tabs with it.
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        open_web_ui(port, &bootstrap);
                     }
                 }
 
                 // ── Windows message pump ────────────────────
-                #[cfg(target_os = "windows")]
                 pump_windows_messages();
 
                 thread::sleep(POLL_INTERVAL);
             }
         });
 
-        Ok((
-            Self {
-                _thread: Some(thread_handle),
-                _stop_tx: stop_tx,
-            },
-            quit_rx,
-        ))
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok((
+                Self {
+                    _thread: Some(thread_handle),
+                    _stop_tx: stop_tx,
+                },
+                quit_rx,
+            )),
+            Ok(Err(err)) => {
+                let _ = thread_handle.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = thread_handle.join();
+                Err(TrayError::Build(
+                    "tray thread exited before initialization completed".into(),
+                ))
+            }
+        }
     }
 }
 
 impl Drop for TrayController {
     fn drop(&mut self) {
-        let _ = self._stop_tx.send(());
+        let _ = self._stop_tx.try_send(());
+        if let Some(handle) = self._thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
 /// Pump all pending Windows messages on the current thread.
-#[cfg(target_os = "windows")]
 fn pump_windows_messages() {
     use windows::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
