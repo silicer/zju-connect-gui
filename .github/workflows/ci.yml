@@ -3,6 +3,8 @@ name: CI
 on:
   push:
     branches:
+      - master
+      - dev
       - 'feature/*'
       - 'refactor/*'
   pull_request:
@@ -12,38 +14,84 @@ on:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 permissions:
   contents: read
 
+env:
+  EBPF_NIGHTLY: nightly-2026-11-25
+  BPF_LINKER_VERSION: v0.13.0
+  BPF_LINKER_SHA256_X86_64: 0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410
+
 jobs:
   fmt-clippy-test:
-    name: fmt + clippy + test (linux)
+    name: fmt + clippy + test (linux + eBPF)
     runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # `rust-toolchain.toml` pins 1.95.0, but rustup in CI only has what this step
       # installs. Asking for `@stable` would install a channel the project does not
       # pin and then have cargo fetch 1.95.0 on its own, so a new stable release
       # could still be what compiles the code. Read the pin instead.
       - name: Install rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: "1.95.0"
           components: rustfmt, clippy
 
+      - name: Install eBPF build toolchain (Linux)
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$EBPF_NIGHTLY" --profile minimal --component rust-src
+          ASSET="bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o /tmp/bpf-linker.tar.zst             "https://github.com/aya-rs/bpf-linker/releases/download/${BPF_LINKER_VERSION}/${ASSET}"
+          echo "${BPF_LINKER_SHA256_X86_64}  /tmp/bpf-linker.tar.zst" | sha256sum -c -
+          tar -xf /tmp/bpf-linker.tar.zst -C "$HOME/.local/bin"
+          chmod +x "$HOME/.local/bin/bpf-linker"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
       - name: Cache cargo registry & target
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
 
       - name: cargo clippy
+        env:
+          ZJU_PERPROC_REQUIRE_EBPF: "1"
+          ZJU_PERPROC_EBPF_TOOLCHAIN: ${{ env.EBPF_NIGHTLY }}
         run: cargo clippy --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
 
       - name: cargo test
+        env:
+          ZJU_PERPROC_REQUIRE_EBPF: "1"
+          ZJU_PERPROC_EBPF_TOOLCHAIN: ${{ env.EBPF_NIGHTLY }}
         run: cargo test --target x86_64-unknown-linux-gnu --all-targets
+
+  windows-check:
+    name: clippy + test (windows)
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.95.0"
+          components: clippy
+
+      - name: Cache cargo registry & target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: cargo test
+        run: cargo test --all-targets

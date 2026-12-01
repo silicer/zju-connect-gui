@@ -57,9 +57,24 @@ cargo build --release --target x86_64-pc-windows-gnu
 
 ### Linux AppImage
 
+The build script downloads `linuxdeploy` from its rolling `continuous` release and
+refuses to run an unverified copy — that is the whole point of the gate, since the
+downloader executes what it fetched. Pin the digest for the build you are making:
+
 ```sh
-bash scripts/build_linux_appimage.sh
+# Pin the digest of the linuxdeploy AppImage you trust, then build.
+LINUXDEPLOY_SHA256=<sha256 of linuxdeploy-x86_64.AppImage> \
+  bash scripts/build_linux_appimage.sh
 # → zju-connect-gui-x86_64.AppImage
+```
+
+`linuxdeploy` publishes no `.sha256` sidecar and retags `continuous` on every
+release, so there is nothing stable to hard-code. If you are building from a tree
+you already trust and understand the risk, `ALLOW_UNVERIFIED_LINUXDEPLOY=1`
+downgrades the gate to a warning:
+
+```sh
+ALLOW_UNVERIFIED_LINUXDEPLOY=1 bash scripts/build_linux_appimage.sh
 ```
 
 ## Release packages

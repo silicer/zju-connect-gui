@@ -32,11 +32,17 @@
 use std::path::Path;
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // `embed_resource` looks for `rc.exe`/`llvm-rc` on `PATH` and silently does
+        // nothing when it cannot find one, which would ship a Windows binary without
+        // its icon and manifest. Watch `PATH` so switching toolchains rebuilds.
+        println!("cargo:rerun-if-env-changed=PATH");
         embed_resource::compile("assets/app.rc", embed_resource::NONE);
+        println!("cargo:rerun-if-changed=assets/app.rc");
+        println!("cargo:rerun-if-changed=assets/gemini.ico");
     }
-    println!("cargo:rerun-if-changed=assets/app.rc");
-    println!("cargo:rerun-if-changed=assets/gemini.ico");
 
     // Windows/MSVC only (a no-op on every other target): link the VCRuntime
     // statically while leaving the Universal CRT dynamic. The UCRT is part of
@@ -46,6 +52,13 @@ fn main() {
     static_vcruntime::metabuild();
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rerun-if-changed={EBPF_DIR}/src");
+        println!("cargo:rerun-if-changed={EBPF_DIR}/Cargo.toml");
+        println!("cargo:rerun-if-changed=Cargo.lock");
+        println!("cargo:rerun-if-env-changed=ZJU_PERPROC_SKIP_EBPF");
+        println!("cargo:rerun-if-env-changed=ZJU_PERPROC_EBPF_TOOLCHAIN");
+        println!("cargo:rerun-if-env-changed=ZJU_PERPROC_REQUIRE_EBPF");
+        println!("cargo:rerun-if-env-changed=PATH");
         build_ebpf();
     }
 }
@@ -70,15 +83,6 @@ const EBPF_ARTIFACT: &str = "zju-perproc-ebpf";
 /// be produced at all.
 #[cfg(target_os = "linux")]
 fn build_ebpf() {
-    // Watch the whole crate, not just `main.rs`: splitting the program across
-    // modules is the obvious next refactor, and a stale eBPF object is invisible
-    // (it still links and still attaches — it just behaves like the old code).
-    println!("cargo:rerun-if-changed={EBPF_DIR}/src");
-    println!("cargo:rerun-if-changed={EBPF_DIR}/Cargo.toml");
-    println!("cargo:rerun-if-env-changed=ZJU_PERPROC_SKIP_EBPF");
-    println!("cargo:rerun-if-env-changed=ZJU_PERPROC_EBPF_TOOLCHAIN");
-    println!("cargo:rerun-if-env-changed=ZJU_PERPROC_REQUIRE_EBPF");
-
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR is always set by cargo");
     let artifact = Path::new(&out_dir).join(EBPF_ARTIFACT);
 
@@ -99,8 +103,8 @@ fn build_ebpf() {
     // The toolchain is the one thing callers may need to override: CI pins an
     // exact nightly, and a local machine may only have one of several.
     let toolchain_override = std::env::var("ZJU_PERPROC_EBPF_TOOLCHAIN").ok();
-    let toolchain = match toolchain_override.as_deref() {
-        Some(name) if !name.trim().is_empty() => aya_build::Toolchain::Custom(name),
+    let toolchain = match toolchain_override.as_deref().map(str::trim) {
+        Some(name) if !name.is_empty() => aya_build::Toolchain::Custom(name),
         _ => aya_build::Toolchain::Nightly,
     };
 
@@ -113,11 +117,14 @@ fn build_ebpf() {
 
     match aya_build::build_ebpf([package], toolchain) {
         Ok(()) => {
-            if !artifact.is_file() {
-                // aya-build reports success but the artifact is missing: better to
-                // degrade than to fail the link.
+            let valid = std::fs::metadata(&artifact)
+                .map(|m| m.is_file() && m.len() > 0)
+                .unwrap_or(false);
+            if !valid {
+                // aya-build reports success but the artifact is missing or empty:
+                // better to degrade (or fail when required) than to ship a stub.
                 fail_or_degrade(format!(
-                    "the eBPF build reported success but {EBPF_ARTIFACT} is missing"
+                    "the eBPF build reported success but {EBPF_ARTIFACT} is missing or empty"
                 ));
                 write_placeholder(&artifact);
             }
@@ -140,6 +147,19 @@ fn build_ebpf() {
 fn build_ebpf() {
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR is always set by cargo");
     let artifact = Path::new(&out_dir).join(EBPF_ARTIFACT);
+    if skip_requested() {
+        if require_requested() {
+            panic!(
+                "ZJU_PERPROC_SKIP_EBPF and ZJU_PERPROC_REQUIRE_EBPF are both set: refusing to ship \
+                 a build that knowingly lacks the eBPF object"
+            );
+        }
+        println!(
+            "cargo:warning=ZJU_PERPROC_SKIP_EBPF is set: per-process proxying will not work in this build"
+        );
+        write_placeholder(&artifact);
+        return;
+    }
     fail_or_degrade(
         "this host cannot build the eBPF object: cross-building it needs `aya-build`, which is a \
          Linux-only build dependency. Build the Linux package on a Linux host."

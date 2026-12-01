@@ -10,6 +10,9 @@ client_data.json
 gui_pending_connect.json
 gui_settings.json
 gui_captcha.png
+# Created per session by proxy::manager::spawn_child; carries the VPN password,
+# so it must never be committed even if a build is interrupted mid-session.
+gui_child*.toml
 start-elevated.ps1
 stop-elevated.ps1
 stop-elevated.result
@@ -29,3 +32,12 @@ zju-connect.stop
 # Per-machine linker config must never be committed (it pins a default target
 # and absolute toolchain paths). Use `.cargo/config.toml.example` instead.
 /.cargo/config.toml
+
+# Cross-compilation target dirs (`CARGO_TARGET_DIR=target-win` / `target-mac`,
+# see AGENTS.md) and scratch dirs used while assembling a review package.
+/target-*/
+/.tmp-*/
+
+# Local archive of the review packages handed to the external reviewer
+# (zips, extracted trees, notes). Regenerated per round, never part of the crate.
+/review-package/

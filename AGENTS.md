@@ -24,23 +24,70 @@ this repository.
   the child from any console handle, which breaks `GenerateConsoleCtrlEvent`.
   The hidden console allocated by `platform::init_console_for_signaling` is
   load-bearing.
+- **Never put the VPN password on a command line.** It goes into a `0o600`
+  config file passed via `--config` (see `LaunchOptions::write_private_config`
+  and `child_config_path_for` in `proxy::manager`), and the file is deleted when
+  the child exits. argv is world-readable to every local user. The file name is
+  unique per start attempt (`gui_child.<generation>.<random>.toml`) so a losing
+  concurrent `start()` can only ever delete its own file; `cleanup_stale_child_configs`
+  sweeps leftovers at startup.
+- **Secrets on disk go through `backend::fs_util`**, never `fs::write`/`File::create`:
+  atomic rename, `O_NOFOLLOW`, `0o600`, and a protected user-only DACL on Windows
+  applied to the still-open temp file before any plaintext is written. Use
+  `write_private` for files only this process and its children read
+  (`gui_child*.toml`), and `write_private_for_user` for files a later
+  non-elevated launch must still open (`gui_settings.json`, pending-connect
+  markers) — it hands ownership back to the invoking user under `sudo`/`pkexec`
+  and adds the desktop shell SID under Over-the-Shoulder UAC.
+- **Reading a secret back also goes through `backend::fs_util::read_private_for_user`**,
+  never `fs::read`: `O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT`, a regular-file
+  check, a single-link check (hardlink abuse), an owner check under elevation
+  (must be the invoking user or root), and a hard byte cap. A plain `fs::read` on
+  `gui_settings.json` under `sudo` lets any local user symlink it at another
+  account's `0600` file and have root hand them the plaintext VPN password.
+- **`scripts/build_linux_appimage.sh` is fail-closed on `linuxdeploy`**: it
+  executes the AppImage it downloaded, so an unverified copy is a code-execution
+  sink. `LINUXDEPLOY_SHA256` must be set, or the caller must explicitly pass
+  `ALLOW_UNVERIFIED_LINUXDEPLOY=1`. The cached-copy branch applies the same gate —
+  do not "optimize" it back into a skip.
 - **Don't re-introduce a third-party proxifier** (ProxyBridge, Proxifier, ...)
   for the per-process proxy. It is implemented in `proxy::perproc`: WinDivert
   packet reflection on Windows, cgroup/eBPF socket-address rewriting on Linux.
   Both replace the library completely — no DLL/so loading, no in-process relay
   owned by someone else.
+- **Never load or install an unverified `WinDivert.dll` / `WinDivert64.sys`.**
+  Both files are pinned by SHA-256 in `proxy::windivert` (`DLL_SHA256`,
+  `DRIVER_SHA256`) and every path that copies or loads one must go through
+  `open_regular_nofollow_read` + `read_bounded` (or `verify_open_file_for_load`
+  for an already-open handle) — the hash is computed over the bytes that are then
+  used, never over a path that is re-opened afterwards. The DLL is loaded *by an
+  elevated process* from a directory the user can write to, and the driver is
+  loaded by the kernel: an unchecked swap is a local privilege escalation, and for
+  the driver a bring-your-own-vulnerable-driver attack. `backend::digest` holds the
+  hashing helpers (and is the only reason `sha2` is a dependency — keep it that
+  way rather than declaring it unused).
 
 ## Where things live
 
 ```
 src/
   backend/                     OS-agnostic core
-    launch_options.rs          fields + normalize + validate + build_args
+    launch_options.rs          fields + normalize + validate + build_args;
+                               password is written to a private --config file
+                               (write_private_config), never into argv
     settings_store.rs          gui_settings.json (reapplies fixed defaults
-                               on load AND save)
+                               on load AND save); with_legacy_dir reads a
+                               pre-move file next to the executable once
     pending_connect_store.rs   gui_pending_connect.json with 5-min TTL
+    fs_util.rs                 write_private: atomic temp+rename, O_NOFOLLOW,
+                               0o600 on unix, user-only DACL on Windows
+    digest.rs                  SHA-256 helpers for the pinned WinDivert binaries
     relaunch_args.rs           --resume-pending-connect --wait-parent-pid=N
-    paths.rs                   resolve_app_dir() = parent of current_exe
+    paths.rs                   resolve_app_dir() = parent of current_exe (the
+                               read-only install dir: bundled binaries, captcha
+                               PNG, child cwd); resolve_data_dir() = per-user
+                               writable state (settings, pending marker, port
+                               file, instance lock)
     external_links.rs          open_eip (opens the EIP portal in the
                                configured browser — new window by default,
                                OS default handler when unset; never touches
@@ -82,21 +129,27 @@ src/
                                acquire_single_instance, SingleInstanceGuard
   web/                         HTTP server + SSE bridge
     server.rs                  axum router, port selection (try-last, then
-                               OS-assigned), per-launch token auth middleware
-                               (X-Auth-Token header / ?token= query), SSE
-                               endpoint with BroadcastStream
+                               OS-assigned), session-cookie auth middleware,
+                               BootstrapIssuer (one-time codes), SSE endpoint
+                               with BroadcastStream
     handlers.rs                REST handlers: /api/settings, /api/start,
                                /api/stop, /api/submit-input, /api/elevate,
                                /api/status, /api/browsers,
-                               /api/select-browser-file, /api/open-eip
+                               /api/select-browser-file, /api/open-eip,
+                               /api/quit
     bridge.rs                  WebUiBridge: implements UiBridge trait, converts
                                ProxyEvent → SseEvent → broadcast send
     assets.rs                  include_str!-embedded frontend files
-  tray.rs + tray/              Linux ksni impl, Windows/macOS tray-icon impl;
-                               left-click opens browser, menu has 打开网页 + 退出
+  tray.rs + tray/              Linux ksni impl, Windows tray-icon impl;
+                               left-click opens browser, menu has 打开网页 + 退出.
+                               macOS ships no tray implementation (the tray
+                               libraries want the main thread); `tray::unsupported_impl`
+                               returns TrayError::Build so startup degrades
+                               instead of panicking
   main.rs                      console init, single-instance lock acquire,
                                argv parse, web server start, tray init,
-                               elevation flow, graceful shutdown
+                               elevation flow, graceful shutdown (tray menu,
+                               POST /api/quit, or SIGINT/SIGTERM)
 web/
   index.html                   Alpine.js SPA: settings tab, logs tab, captcha
                                modal (click-to-mark), input modal, start/stop
@@ -145,11 +198,31 @@ tests/
 | GET | `/api/browsers` | List locally installed browsers (name/path/chrome-firefox kind) |
 | POST | `/api/select-browser-file` | Open a native file-picker dialog; returns `{path}` or `{path: null}` on cancel; 409 while a dialog is already open |
 | POST | `/api/open-eip` | Open the EIP portal in the browser; an optional `{options}` body (the UI's live settings) overrides the settings store, so a freshly picked browser applies without reconnecting; no session required |
-| GET | `/api/events` | SSE stream: log, state, need_input, need_captcha, proxy_error |
+| POST | `/api/auth/exchange` | Redeem a one-time bootstrap code for the HttpOnly session cookie; **outside** the auth layer (it is how you get auth); 403 on bad Host/Origin or a spent code |
+| POST | `/api/quit` | Graceful shutdown; the only way out on platforms without a tray |
+| GET | `/api/events` | SSE stream: log, state, need_input, need_captcha, proxy_error, **resync** |
 | GET | `/` | Serve index.html |
 | GET | `/static/{path}` | Serve embedded static files |
 
-Auth: every `/api/*` route (including SSE) requires the per-launch token — pass it as the `X-Auth-Token` header; only the SSE stream additionally accepts `?token=` (EventSource cannot set headers), so a leaked `?token=` URL cannot drive state-changing requests. The app opens `http://localhost:{port}/?token=...`; the token is regenerated each launch and never persisted. The server also rejects requests whose `Host` header is not `localhost:{port}` / `127.0.0.1:{port}` (case-insensitive, DNS-rebinding protection).
+Auth: every `/api/*` route requires the per-launch session. The credential is an
+`HttpOnly; SameSite=Strict; Path=/api` cookie, so page scripts cannot read it and it
+never enters `localStorage`, the address bar, or browser history.
+
+Bootstrap: the app opens `http://localhost:{port}/?code=<one-time code>`. The page
+POSTs that code to `/api/auth/exchange` (the only route outside the auth layer, since
+it is how a client obtains auth), which sets the cookie and answers with
+`Cache-Control: no-store`. Codes are single-use, expire after 60 s, and at most 64 are
+live at once, so a URL captured from `/proc/<pid>/cmdline`, history, or a
+session-restore file is worth one wasted request.
+
+Scripted/CLI callers may still pass the per-launch token in the `X-Auth-Token`
+header; `?token=` is accepted **only** on `GET /api/events` (EventSource cannot set
+headers), so a leaked `?token=` URL cannot drive state-changing requests. The token is
+regenerated each launch and never persisted.
+
+The server rejects requests whose `Host` header is not `localhost:{port}` /
+`127.0.0.1:{port}` (case-insensitive, DNS-rebinding protection) and cross-origin
+`Origin` values, on both the API and the exchange route.
 
 ## Verification gates (run before committing)
 
@@ -159,9 +232,35 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ```
 
-Set `ZJU_PERPROC_SKIP_EBPF=1` to skip the eBPF build when no nightly toolchain
-is available; the app still builds and runs, and the per-process proxy simply
-refuses to start on Linux with an actionable message.
+Windows-only code is cfg-gated out of a Linux host build, so check it explicitly:
+
+```sh
+cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings
+```
+
+macOS-only code is gated out of both, so check it too. `rustup target add
+x86_64-apple-darwin` needs a full SDK download; `-Zbuild-std` builds the
+standard library from `rust-src` instead, so a nightly toolchain is enough:
+
+```sh
+RUSTUP_TOOLCHAIN=nightly cargo clippy --target x86_64-apple-darwin \
+  --all-targets -Zbuild-std=std,panic_abort -- -D warnings
+```
+
+Neither cross target can run the tests, so these are compile-only gates. A cfg
+predicate that is wrong for a platform (a helper gated `all(unix,
+not(macos))` while its only caller compiles everywhere) is caught by them but
+never by the host build.
+
+The eBPF object is built by `build.rs` and needs a nightly toolchain with
+`rust-src` plus `bpf-linker`. Without one, `build.rs` writes an empty
+placeholder and the per-process proxy refuses to start on Linux with an
+actionable message — but that degraded mode is a **test blind spot**:
+`linux.rs`'s object-structure unit test returns early on an empty object, so it
+passes without testing anything. Set `ZJU_PERPROC_REQUIRE_EBPF=1` (as CI does)
+to make a missing object a hard error, `ZJU_PERPROC_SKIP_EBPF=1` to skip the
+attempt deliberately, or `ZJU_PERPROC_EBPF_TOOLCHAIN=<name>` to pick the
+nightly. Setting both SKIP and REQUIRE panics on purpose.
 
 ## What's deferred (intentionally)
 

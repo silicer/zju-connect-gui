@@ -10,12 +10,18 @@ on:
   pull_request:
     branches:
       - master
+      - dev
+
+concurrency:
+  group: build-packages-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 permissions:
   contents: read
 
 env:
   APP_NAME: zju-connect-gui
+  EBPF_NIGHTLY: nightly-2026-11-25
 
 jobs:
   # ── Linux (x86_64 native + arm64 native) — static musl ──────────────
@@ -48,18 +54,18 @@ jobs:
             core: zju-connect-linux-arm64.zip
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install rust toolchain
         # Reads `rust-toolchain.toml` (pinned to 1.95.0) and only adds the
         # cross target; `@stable` would silently float the compiler.
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: "1.95.0"
           targets: ${{ matrix.target }}
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}
 
@@ -75,7 +81,6 @@ jobs:
           # links against the VM layout of that same compiler, so an unannounced
           # nightly bump turns a release build red for reasons unrelated to the
           # change being released. Bump both together.
-          EBPF_NIGHTLY: nightly-2026-11-25
           BPF_LINKER_VERSION: v0.13.0
           # SHA-256 of bpf-linker-${ARCH}-unknown-linux-musl.tar.zst, from the
           # release's asset digest. A 27 MB prebuilt static binary downloaded over
@@ -111,7 +116,7 @@ jobs:
         # nightly instead of whatever `nightly` currently resolves to.
         env:
           ZJU_PERPROC_REQUIRE_EBPF: "1"
-          ZJU_PERPROC_EBPF_TOOLCHAIN: nightly-2026-11-25
+          ZJU_PERPROC_EBPF_TOOLCHAIN: ${{ env.EBPF_NIGHTLY }}
         run: cargo build --release --target ${{ matrix.target }}
 
       # A static musl binary must have no PT_INTERP program header (else it
@@ -120,15 +125,19 @@ jobs:
       # interpreter alone is not enough.
       - name: Verify static linkage
         run: |
+          set -euo pipefail
           BIN=target/${{ matrix.target }}/release/${{ env.APP_NAME }}
+          test -x "$BIN" || { echo "::error::binary missing: $BIN"; exit 1; }
           file "$BIN"
-          if readelf -l "$BIN" | grep -q INTERP; then
+          phdrs=$(readelf -l "$BIN")
+          if grep -q INTERP <<< "$phdrs"; then
             echo "::error::${{ env.APP_NAME }} is dynamically linked (has PT_INTERP)"
             exit 1
           fi
-          if readelf -d "$BIN" | grep -q NEEDED; then
+          dyn=$(readelf -d "$BIN")
+          if grep -q NEEDED <<< "$dyn"; then
             echo "::error::${{ env.APP_NAME }} has dynamic library dependencies"
-            readelf -d "$BIN" | grep NEEDED
+            grep NEEDED <<< "$dyn"
             exit 1
           fi
           echo "OK: ${{ env.APP_NAME }} is statically linked"
@@ -136,11 +145,15 @@ jobs:
       - name: Download zju-connect core
         env:
           ASSET: ${{ matrix.core }}
+          ARCH: ${{ matrix.arch }}
           GH_TOKEN: ${{ github.token }}
-          # Optional pin (repository variable ZJU_CONNECT_TAG). Without it the newest
-          # release is packaged, so re-running the same commit can ship a different
-          # core binary; set it once a release is known to work.
-          PIN: ${{ vars.ZJU_CONNECT_TAG }}
+          # Pinned release. Re-running the same commit must ship the same core
+          # binary, so the tag and the per-asset digests are hard-coded here; the
+          # repository variables still override them without a code change when a
+          # new release has been reviewed.
+          PIN: "${{ vars.ZJU_CONNECT_TAG || 'v1.3.1' }}"
+          SHA256_X86_64: "${{ vars.ZJU_CONNECT_SHA256_LINUX_X86_64 || 'd7cd61a580b085570a364202c97d32fd9f07b38eb0dda75675a44067b9764238' }}"
+          SHA256_ARM64: "${{ vars.ZJU_CONNECT_SHA256_LINUX_ARM64 || '33c13ae0cc276a55d4777bd7bafc1e4bcc534143100306904e874ccba4fad625' }}"
         run: |
           # The GUI launches `<app_dir>/bin/zju-connect`, so ship the core next to
           # it, ready to run. Resolve the tag first (authenticated, so no API rate
@@ -150,12 +163,22 @@ jobs:
           if [ -z "$tag" ]; then
             tag=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
               https://api.github.com/repos/Mythologyli/zju-connect/releases/latest \
-              | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+              | jq -er '.tag_name')
           fi
           test -n "$tag" || { echo "::error::cannot resolve the zju-connect release tag"; exit 1; }
           echo "zju-connect core: $tag ($ASSET)"
           curl -fsSL -o core.zip \
             "https://github.com/Mythologyli/zju-connect/releases/download/$tag/$ASSET"
+          case "$ARCH" in
+            x86_64) expected_sha256="$SHA256_X86_64" ;;
+            arm64)  expected_sha256="$SHA256_ARM64" ;;
+            *)      expected_sha256="" ;;
+          esac
+          test -n "$expected_sha256" || {
+            echo "::error::no pinned zju-connect SHA-256 for linux/$ARCH; refusing to package an unverified core"
+            exit 1
+          }
+          echo "${expected_sha256}  core.zip" | sha256sum -c -
           unzip -o -q core.zip -d core
           rm -f core.zip
           chmod +x core/zju-connect
@@ -179,7 +202,7 @@ jobs:
       # these ("not a valid zip file"); use the web UI, or
       # `gh api .../actions/artifacts/<id>/zip`, which returns the raw file.
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           path: ${{ env.APP_NAME }}-linux-${{ matrix.arch }}-musl.tar.gz
           archive: false
@@ -204,18 +227,18 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install rust toolchain
         # Reads `rust-toolchain.toml` (pinned to 1.95.0) and only adds the
         # cross target; `@stable` would silently float the compiler.
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: "1.95.0"
           targets: ${{ matrix.target }}
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}
 
@@ -266,11 +289,12 @@ jobs:
         shell: pwsh
         env:
           ASSET: ${{ matrix.core }}
+          ARCH: ${{ matrix.arch }}
           GH_TOKEN: ${{ github.token }}
-          # Optional pin (repository variable ZJU_CONNECT_TAG). Without it the newest
-          # release is packaged, so re-running the same commit can ship a different
-          # core binary; set it once a release is known to work.
-          PIN: ${{ vars.ZJU_CONNECT_TAG }}
+          # Pinned release; see the Linux job for what the defaults are for.
+          PIN: "${{ vars.ZJU_CONNECT_TAG || 'v1.3.1' }}"
+          SHA256_X86_64: "${{ vars.ZJU_CONNECT_SHA256_WINDOWS_X86_64 || 'e14de6f0ede80f5ad9b6b865d33c61960206f27d02eb24f81643c709d97265c8' }}"
+          SHA256_ARM64: "${{ vars.ZJU_CONNECT_SHA256_WINDOWS_ARM64 || '3701487b9d03b14351fd38a14f7c5137be3bc17668557a6603221e56e5be5eff' }}"
         run: |
           # The GUI launches `<app_dir>\bin\zju-connect.exe`, so ship the core
           # next to it, ready to run. Resolve the tag first (authenticated, so no
@@ -285,6 +309,15 @@ jobs:
           if (-not $tag) { Write-Error 'cannot resolve the zju-connect release tag'; exit 1 }
           Write-Host "zju-connect core: $tag ($env:ASSET)"
           Invoke-WebRequest -Uri "https://github.com/Mythologyli/zju-connect/releases/download/$tag/$env:ASSET" -OutFile core.zip
+          $expectedSha256 = if ($env:ARCH -eq 'x86_64') { $env:SHA256_X86_64 } elseif ($env:ARCH -eq 'arm64') { $env:SHA256_ARM64 } else { '' }
+          if (-not $expectedSha256) {
+            Write-Error "no pinned zju-connect SHA-256 for windows/$env:ARCH; refusing to package an unverified core"
+            exit 1
+          }
+          $actual = (Get-FileHash -Algorithm SHA256 -Path core.zip).Hash.ToLower()
+          if ($actual -ne $expectedSha256.ToLower()) {
+            throw "zju-connect core checksum mismatch: got $actual, expected $expectedSha256"
+          }
           Expand-Archive -Path core.zip -DestinationPath core -Force
           Remove-Item core.zip
 
@@ -295,8 +328,11 @@ jobs:
           Copy-Item target\${{ matrix.target }}\release\${{ env.APP_NAME }}.exe dist\
           Copy-Item core\zju-connect.exe dist\bin\zju-connect.exe
 
-          # Bundle the WinDivert driver when available (x86_64 only)
-          if (Test-Path target\windivert-dist\WinDivert64.sys) {
+          # Bundle the WinDivert driver (required on x86_64; unsupported on arm64)
+          if ('${{ matrix.target }}' -eq 'x86_64-pc-windows-msvc') {
+            if (-not (Test-Path target\windivert-dist\WinDivert64.sys) -or -not (Test-Path target\windivert-dist\WinDivert.dll)) {
+              throw "WinDivert64.sys / WinDivert.dll missing for Windows x86_64 package"
+            }
             New-Item -ItemType Directory -Force -Path dist\windivert | Out-Null
             Copy-Item target\windivert-dist\* dist\windivert\
             Write-Host "WinDivert bundled for Windows ${{ matrix.arch }}"
@@ -309,7 +345,7 @@ jobs:
       # `upload-artifact` zips `dist` once. Pre-zipping it here (as this job used
       # to) would nest a second archive inside the artifact.
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ env.APP_NAME }}-windows-${{ matrix.arch }}
           path: dist
@@ -318,20 +354,20 @@ jobs:
   # ── macOS (arm64 only) ──────────────────────────────────────────────
   build-macos:
     name: macOS (arm64)
-    runs-on: macos-latest
+    runs-on: macos-15
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: "1.95.0"
           targets: aarch64-apple-darwin
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       # macOS: the per-process proxy has no supported intercept mechanism here
       # (no WinDivert, no cgroup/eBPF connect hook) and is compiled out.
@@ -343,10 +379,9 @@ jobs:
         env:
           ASSET: zju-connect-darwin-arm64.zip
           GH_TOKEN: ${{ github.token }}
-          # Optional pin (repository variable ZJU_CONNECT_TAG). Without it the newest
-          # release is packaged, so re-running the same commit can ship a different
-          # core binary; set it once a release is known to work.
-          PIN: ${{ vars.ZJU_CONNECT_TAG }}
+          # Pinned release; see the Linux job for what the defaults are for.
+          PIN: "${{ vars.ZJU_CONNECT_TAG || 'v1.3.1' }}"
+          EXPECTED_SHA256: "${{ vars.ZJU_CONNECT_SHA256_MACOS_ARM64 || '1003088f144a178c3fe0b8ebb4e00ee93f2aa8a53876db97b521e5afc82cdba2' }}"
         run: |
           # The GUI launches `<app_dir>/bin/zju-connect`, so ship the core next to
           # it, ready to run. Resolve the tag first (authenticated, so no API rate
@@ -356,12 +391,17 @@ jobs:
           if [ -z "$tag" ]; then
             tag=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
               https://api.github.com/repos/Mythologyli/zju-connect/releases/latest \
-              | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+              | jq -er '.tag_name')
           fi
           test -n "$tag" || { echo "::error::cannot resolve the zju-connect release tag"; exit 1; }
           echo "zju-connect core: $tag ($ASSET)"
           curl -fsSL -o core.zip \
             "https://github.com/Mythologyli/zju-connect/releases/download/$tag/$ASSET"
+          test -n "$EXPECTED_SHA256" || {
+            echo "::error::no pinned zju-connect SHA-256 for macos/arm64; refusing to package an unverified core"
+            exit 1
+          }
+          echo "${EXPECTED_SHA256}  core.zip" | shasum -a 256 -c -
           unzip -o -q core.zip -d core
           rm -f core.zip
           chmod +x core/zju-connect
@@ -383,7 +423,7 @@ jobs:
       # these ("not a valid zip file"); use the web UI, or
       # `gh api .../actions/artifacts/<id>/zip`, which returns the raw file.
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           path: ${{ env.APP_NAME }}-macos-arm64.tar.gz
           archive: false
