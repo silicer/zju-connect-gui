@@ -75,6 +75,14 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(10);
 /// is exact and cannot be spoofed by a renamed binary), but it is only known after
 /// the child is spawned, so the name is a second line of defence for the window
 /// between the client starting and the pid reaching the interceptor.
+///
+/// Gated to the platforms that actually have an interceptor: macOS and
+/// Windows-ARM64 compile the whole per-process feature out, and an ungated
+/// constant there is dead code that `-D warnings` would reject.
+#[cfg(any(
+    target_os = "linux",
+    all(target_os = "windows", target_arch = "x86_64")
+))]
 pub(crate) const VPN_CLIENT_NAME: &str = "zju-connect";
 
 /// Whether an executable name belongs to the VPN client.
@@ -84,6 +92,13 @@ pub(crate) const VPN_CLIENT_NAME: &str = "zju-connect";
 /// matches. Process lists may hold a full path (the UI tells people to paste one),
 /// so only the last component is compared — a directory called `zju-connect` must
 /// not make an unrelated binary look like the client.
+///
+/// Gated like [`VPN_CLIENT_NAME`]: only the Linux and Windows-x86_64 interceptors
+/// call it, and both are compiled out everywhere else.
+#[cfg(any(
+    target_os = "linux",
+    all(target_os = "windows", target_arch = "x86_64")
+))]
 pub(crate) fn is_vpn_client(name: &str) -> bool {
     let file_name = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let stem = file_name
@@ -134,7 +149,7 @@ pub fn is_requested(options: &LaunchOptions) -> bool {
 
 /// The platform-independent form of [`is_active`], for unit tests.
 pub fn is_active_for(enabled: bool, processes: &[String], tun_mode: bool) -> bool {
-    enabled && !processes.is_empty() && !tun_mode
+    enabled && processes.iter().any(|p| !p.trim().is_empty()) && !tun_mode
 }
 
 /// One entry of the process list, matched against an executable name.
@@ -144,19 +159,43 @@ pub fn is_active_for(enabled: bool, processes: &[String], tun_mode: bool) -> boo
 /// process names are `mstsc.exe`, and a user typing `MSTSC.EXE` should not have
 /// to care.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProcessPattern(String);
+pub struct ProcessPattern {
+    raw: String,
+    normalized: String,
+    has_sep: bool,
+}
 
 impl ProcessPattern {
     pub fn new(pattern: impl Into<String>) -> Self {
-        Self(pattern.into().trim().to_string())
+        let raw = pattern.into().trim().to_string();
+        let has_sep = raw.contains('/') || raw.contains('\\');
+        let normalized = raw.replace('\\', "/").to_lowercase();
+        Self {
+            raw,
+            normalized,
+            has_sep,
+        }
     }
 
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.raw
     }
 
-    fn is_match(&self, name: &str) -> bool {
-        wildcard_eq(&self.0.to_lowercase(), &name.to_lowercase())
+    fn is_match(&self, executable: &str) -> bool {
+        if self.has_sep {
+            if executable.contains('/') || executable.contains('\\') {
+                let norm_exe = executable.replace('\\', "/").to_lowercase();
+                wildcard_eq(&self.normalized, &norm_exe)
+            } else {
+                // Do not downgrade a path-qualified rule to a bare basename
+                // match: on Linux any unprivileged process can spoof `comm` via
+                // `prctl(PR_SET_NAME)`.
+                false
+            }
+        } else {
+            let name = executable_name(executable);
+            wildcard_eq(&self.normalized, &name.to_lowercase())
+        }
     }
 }
 
@@ -217,10 +256,11 @@ impl ProcessPolicy {
         self.patterns.len()
     }
 
-    /// Does this executable name match any configured pattern?
+    /// Does this executable name or path match any configured pattern?
     pub fn matches(&self, executable: &str) -> bool {
-        let name = executable_name(executable);
-        self.patterns.iter().any(|pattern| pattern.is_match(name))
+        self.patterns
+            .iter()
+            .any(|pattern| pattern.is_match(executable))
     }
 
     pub fn describe(&self) -> String {
@@ -302,6 +342,15 @@ impl PerProcProxy {
         // thread, where it would stall unrelated tasks (the SSE fan-out and the
         // child-process supervision share this runtime).
         let interceptor = {
+            struct CancelGuard(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for CancelGuard {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+
+            let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cancel_guard = CancelGuard(cancelled.clone());
             let app_dir = app_dir.clone();
             let policy = policy.clone();
             let resolver = resolver.clone();
@@ -314,8 +363,8 @@ impl PerProcProxy {
             // runs inside `spawn_blocking`, where `Handle::current()` panics. A
             // missing handle makes the platform skip UDP rather than fail to start.
             let udp_runtime = tokio::runtime::Handle::try_current().ok();
-            match tokio::task::spawn_blocking(move || {
-                start_interceptor(
+            let res = tokio::task::spawn_blocking(move || {
+                let started = start_interceptor(
                     relay_port,
                     socks_bind,
                     &app_dir,
@@ -325,10 +374,20 @@ impl PerProcProxy {
                     vpn_pid,
                     relay_has_v6,
                     udp_runtime,
-                )
+                );
+                if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    if let Ok(interceptor) = started {
+                        interceptor.stop();
+                    }
+                    return Err(StartError::Platform(
+                        "interceptor start-up was cancelled".to_string(),
+                    ));
+                }
+                started
             })
-            .await
-            {
+            .await;
+            std::mem::forget(cancel_guard);
+            match res {
                 Ok(Ok(interceptor)) => interceptor,
                 Ok(Err(err)) => {
                     relay.stop();
@@ -355,11 +414,16 @@ impl PerProcProxy {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 ticker.tick().await;
-                let dropped = sweep_resolver.sweep();
-                if dropped > 0 {
-                    log::debug!("per-process proxy: swept {dropped} stale flow(s)");
-                }
-                sweep_interceptor.sweep();
+                let resolver = sweep_resolver.clone();
+                let interceptor = sweep_interceptor.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let dropped = resolver.sweep();
+                    if dropped > 0 {
+                        log::debug!("per-process proxy: swept {dropped} stale flow(s)");
+                    }
+                    interceptor.sweep();
+                })
+                .await;
             }
         });
 
@@ -659,6 +723,11 @@ mod tests {
         assert!(is_active_for(true, &processes, false));
         assert!(!is_active_for(false, &processes, false));
         assert!(!is_active_for(true, &[], false));
+        assert!(!is_active_for(
+            true,
+            &["   ".to_string(), "\t".to_string()],
+            false
+        ));
         assert!(!is_active_for(true, &processes, true));
     }
 
@@ -713,6 +782,10 @@ mod tests {
         assert!(ProcessPolicy::parse(Vec::<String>::new()).is_empty());
     }
 
+    #[cfg(any(
+        target_os = "linux",
+        all(target_os = "windows", target_arch = "x86_64")
+    ))]
     #[test]
     fn the_vpn_client_is_recognised_by_name() {
         // Both spellings, and the full path form the UI tells people to paste.
@@ -744,5 +817,29 @@ mod tests {
         .await
         .expect_err("must refuse an empty process list");
         assert!(matches!(err, StartError::NoProcesses));
+    }
+
+    #[test]
+    fn process_pattern_matches_unix_windows_and_basenames() {
+        let unix = ProcessPattern::new("/usr/bin/xfreerdp");
+        assert!(unix.is_match("/usr/bin/xfreerdp"));
+        assert!(unix.is_match("/usr/bin/XFreeRDP"));
+        assert!(!unix.is_match("/opt/bin/xfreerdp"));
+        // Path-qualified patterns must not match a bare process name (`comm`).
+        assert!(!unix.is_match("xfreerdp"));
+        assert!(!unix.is_match("rdesktop"));
+
+        let win = ProcessPattern::new(r"C:\Windows\System32\mstsc.exe");
+        assert!(win.is_match(r"C:\Windows\System32\mstsc.exe"));
+        assert!(win.is_match(r"c:\windows\system32\MSTSC.EXE"));
+        assert!(win.is_match("C:/Windows/System32/mstsc.exe"));
+        assert!(!win.is_match(r"D:\Windows\System32\mstsc.exe"));
+        assert!(!win.is_match("mstsc.exe"));
+
+        let bare = ProcessPattern::new("mstsc.exe");
+        assert!(bare.is_match("mstsc.exe"));
+        assert!(bare.is_match(r"C:\Windows\System32\mstsc.exe"));
+        assert!(bare.is_match("/usr/local/bin/MSTSC.EXE"));
+        assert!(!bare.is_match("/usr/local/bin/other.exe"));
     }
 }

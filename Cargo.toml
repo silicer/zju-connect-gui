@@ -28,12 +28,17 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io
 log = "0.4"
 env_logger = { version = "0.11", default-features = false }
 base64 = "0.22"
-sha2 = "0.10"
 rand = "0.8"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# SHA-256 for the pinned WinDivert binary hashes (`backend::digest`).
+sha2 = "0.10"
 socket2 = "0.6"
 
-[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+# Only the tray implementations decode the icon PNG; macOS has no tray, so
+# pulling `image` in there would be dead weight (and an unused-dependency warning).
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
 tray-icon = "0.19"
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -57,7 +62,6 @@ windows = { version = "0.58", features = [
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
-    "Win32_Security_Cryptography",
     "Win32_System_Console",
     "Win32_System_Environment",
     "Win32_System_LibraryLoader",

@@ -6,7 +6,8 @@ use std::time::Duration;
 use tokio::process::Child;
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_CANCELLED,
+    ERROR_INVALID_PARAMETER, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID,
@@ -100,6 +101,17 @@ pub fn relaunch_self_elevated(args: &[String]) -> Result<(), ElevationError> {
         }
 
         let code = ret.0 as isize;
+        // `ShellExecuteW` reports a cancelled UAC prompt as SE_ERR_ACCESSDENIED
+        // (5), the same code as a genuine permission failure. `GetLastError` is
+        // the only way to tell them apart: when the user clicks "No" on the
+        // consent dialog the last error is `ERROR_CANCELLED` (1223). Without this
+        // the UI showed "elevation failed" for a user who simply declined, and
+        // the caller could not treat a decline as a normal outcome.
+        let last = GetLastError();
+        if last == ERROR_CANCELLED {
+            log::info!("the user declined the UAC elevation prompt");
+            return Err(ElevationError::UserCancelled);
+        }
         let err = match code {
             0 => "out of memory / resources".to_string(),
             2 => "file not found".to_string(),
@@ -109,7 +121,7 @@ pub fn relaunch_self_elevated(args: &[String]) -> Result<(), ElevationError> {
             32 => "sharing violation".to_string(),
             _ => format!("error code {code}"),
         };
-        log::error!("ShellExecuteW failed: {err}");
+        log::error!("ShellExecuteW failed: {err} (last error {last:?})");
         Err(ElevationError::Failed(format!(
             "ShellExecuteW failed: {err}"
         )))
@@ -117,9 +129,17 @@ pub fn relaunch_self_elevated(args: &[String]) -> Result<(), ElevationError> {
 }
 
 pub fn wait_for_process_exit(pid: u32, timeout: Duration) -> Result<(), WaitError> {
-    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
-        .map_err(|err| WaitError::Io(std::io::Error::other(format!("OpenProcess: {err}"))))?;
-    let timeout_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+    let handle = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+        Ok(h) => h,
+        // Target PID no longer exists — treat as already exited.
+        Err(err) if err.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Ok(()),
+        Err(err) => {
+            return Err(WaitError::Io(std::io::Error::other(format!(
+                "OpenProcess: {err}"
+            ))));
+        }
+    };
+    let timeout_ms = timeout.as_millis().min((u32::MAX - 1) as u128) as u32;
     let result = unsafe { WaitForSingleObject(handle, timeout_ms) };
     let _ = unsafe { CloseHandle(handle) };
     match result {
@@ -213,15 +233,37 @@ impl Drop for SingleInstanceGuard {
 /// the un-elevated integrity level. Failure is reported so the caller can decide to
 /// fall back; it is not an error the user needs to see on its own.
 pub fn spawn_unelevated(program: &str, argv: &[String]) -> Result<(), String> {
+    spawn_unelevated_inner(program, argv, false, false).map(|_| ())
+}
+
+/// Launch `program` under the desktop shell's non-elevated token with
+/// `CREATE_NO_WINDOW`, wait for it to exit, and return its exit code.
+///
+/// Used by `browser_detect::windows_picker` so the WinForms file dialog never
+/// runs with an Administrator token while the GUI is elevated.
+pub fn spawn_unelevated_and_wait(program: &str, argv: &[String]) -> Result<u32, String> {
+    spawn_unelevated_inner(program, argv, true, true).map(|code| code.unwrap_or(1))
+}
+
+fn spawn_unelevated_inner(
+    program: &str,
+    argv: &[String],
+    hide_window: bool,
+    wait: bool,
+) -> Result<Option<u32>, String> {
     use windows::Win32::Security::{
         DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_DUPLICATE,
     };
     use windows::Win32::System::Threading::{
-        CreateProcessWithTokenW, GetCurrentProcessId, CREATE_UNICODE_ENVIRONMENT,
-        LOGON_WITH_PROFILE, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
+        CreateProcessWithTokenW, GetCurrentProcessId, GetExitCodeProcess, CREATE_NO_WINDOW,
+        CREATE_UNICODE_ENVIRONMENT, INFINITE, LOGON_WITH_PROFILE, PROCESS_CREATION_FLAGS,
+        PROCESS_INFORMATION, STARTUPINFOW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
 
+    if program.contains('\0') || argv.iter().any(|a| a.contains('\0')) {
+        return Err("program or argument contains an interior NUL byte".to_string());
+    }
     unsafe {
         // The desktop shell runs at the user's normal integrity level; its token is
         // the one the browser should have.
@@ -301,11 +343,14 @@ pub fn spawn_unelevated(program: &str, argv: &[String]) -> Result<(), String> {
         } else {
             None
         };
-        let creation_flags = if environment_created {
+        let mut creation_flags = if environment_created {
             CREATE_UNICODE_ENVIRONMENT
         } else {
             PROCESS_CREATION_FLAGS(0)
         };
+        if hide_window {
+            creation_flags |= CREATE_NO_WINDOW;
+        }
         let created = CreateProcessWithTokenW(
             primary,
             LOGON_WITH_PROFILE,
@@ -327,13 +372,22 @@ pub fn spawn_unelevated(program: &str, argv: &[String]) -> Result<(), String> {
         created
             .map_err(|err| format!("cannot start {program} with the desktop shell token: {err}"))?;
 
-        // The browser is not our child, so nothing waits for it once the handles are
-        // closed — which is the point: closing them releases the kernel objects and
-        // leaves no zombie (Windows has no zombie state).
+        let exit_code = if wait {
+            let _ = WaitForSingleObject(info.hProcess, INFINITE);
+            let mut code = 0u32;
+            if GetExitCodeProcess(info.hProcess, &mut code).is_ok() {
+                Some(code)
+            } else {
+                Some(1)
+            }
+        } else {
+            None
+        };
+
         let _ = CloseHandle(info.hProcess);
         let _ = CloseHandle(info.hThread);
+        Ok(exit_code)
     }
-    Ok(())
 }
 
 /// Acquire a per-user named mutex. Returns `AlreadyRunning` when the OS reports
@@ -348,7 +402,14 @@ pub fn acquire_single_instance(
     let name = HSTRING::from("Local\\zju-connect-gui-singleton-mutex");
     unsafe {
         let handle = CreateMutexW(None, false, &name).map_err(|err| {
-            SingleInstanceError::Io(std::io::Error::other(format!("CreateMutexW: {err}")))
+            // An elevated instance creates the mutex with an Administrators-only
+            // default DACL; an unelevated launch gets ERROR_ACCESS_DENIED when
+            // trying to open it, which still means another instance is running.
+            if err.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                SingleInstanceError::AlreadyRunning
+            } else {
+                SingleInstanceError::Io(std::io::Error::other(format!("CreateMutexW: {err}")))
+            }
         })?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = CloseHandle(handle);

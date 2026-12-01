@@ -2,6 +2,7 @@ use base64::Engine;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use tokio::fs;
+use tokio::io::AsyncReadExt;
 use tokio::time;
 
 pub const CAPTCHA_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -10,6 +11,23 @@ pub const CAPTCHA_POLL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Refuse captcha files larger than this (a malicious/broken writer must not
 /// cause a huge allocation + base64 expansion broadcast over SSE).
 pub const CAPTCHA_MAX_SIZE: u64 = 10 * 1024 * 1024;
+
+async fn open_captcha_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // FILE_FLAG_OPEN_REPARSE_POINT: open the reparse point itself so
+        // `file.metadata().file_type().is_file()` rejects symlinks/junctions.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    opts.open(path).await
+}
 
 pub fn encode_captcha(data: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(data)
@@ -21,30 +39,72 @@ pub fn encode_captcha(data: &[u8]) -> String {
 pub async fn poll_for_stable_captcha(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     let deadline = tokio::time::Instant::now() + CAPTCHA_POLL_TIMEOUT;
     let mut last_size: u64 = 0;
+    let mut last_mtime: Option<SystemTime> = None;
     let mut stable_count: u32 = 0;
     while tokio::time::Instant::now() < deadline {
         time::sleep(CAPTCHA_POLL_INTERVAL).await;
-        let metadata = match fs::metadata(path).await {
-            Ok(meta) => meta,
-            Err(_) => continue,
+        let metadata = match fs::symlink_metadata(path).await {
+            Ok(meta) if meta.file_type().is_file() => meta,
+            _ => {
+                last_size = 0;
+                last_mtime = None;
+                stable_count = 0;
+                continue;
+            }
         };
         let size = metadata.len();
+        let mtime = metadata.modified().ok();
         if size == 0 || size > CAPTCHA_MAX_SIZE {
+            last_size = 0;
+            last_mtime = None;
+            stable_count = 0;
             continue;
         }
-        if size == last_size {
+        if size == last_size && mtime == last_mtime {
             stable_count += 1;
         } else {
             stable_count = 0;
         }
         last_size = size;
+        last_mtime = mtime;
         if stable_count < 1 {
             continue;
         }
-        match fs::read(path).await {
-            Ok(bytes) if !bytes.is_empty() => return Ok(Some(bytes)),
-            _ => continue,
+        let Ok(file) = open_captcha_nofollow(path).await else {
+            continue;
+        };
+        let Ok(open_meta) = file.metadata().await else {
+            continue;
+        };
+        if !open_meta.file_type().is_file() {
+            continue;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if open_meta.dev() != metadata.dev() || open_meta.ino() != metadata.ino() {
+                last_size = 0;
+                last_mtime = None;
+                stable_count = 0;
+                continue;
+            }
+        }
+        let mut bytes = Vec::new();
+        if file
+            .take(CAPTCHA_MAX_SIZE + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .is_err()
+        {
+            continue;
+        }
+        if bytes.is_empty() || bytes.len() as u64 != size || bytes.len() as u64 > CAPTCHA_MAX_SIZE {
+            last_size = 0;
+            last_mtime = None;
+            stable_count = 0;
+            continue;
+        }
+        return Ok(Some(bytes));
     }
     Ok(None)
 }
@@ -57,10 +117,17 @@ pub async fn monitor_captcha_file<F: FnMut(PathBuf)>(path: PathBuf, mut on_updat
     let mut last_size: u64 = 0;
     loop {
         time::sleep(CAPTCHA_MONITOR_POLL_INTERVAL).await;
-        let Ok(metadata) = fs::metadata(&path).await else {
+        let Ok(metadata) = fs::symlink_metadata(&path).await else {
+            last_mtime = None;
+            last_size = 0;
             continue;
         };
-        if metadata.len() == 0 {
+        if !metadata.file_type().is_file()
+            || metadata.len() == 0
+            || metadata.len() > CAPTCHA_MAX_SIZE
+        {
+            last_mtime = None;
+            last_size = 0;
             continue;
         }
         let current_mtime = metadata.modified().ok();

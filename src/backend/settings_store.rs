@@ -1,3 +1,4 @@
+use crate::backend::fs_util::{read_private_for_user, write_private_for_user};
 use crate::backend::launch_options::{
     default_process_proxy_processes, normalize_launch_options, LaunchOptions, DEFAULT_AUTH_TYPE,
     DEFAULT_CLIENT_DATA_FILE, DEFAULT_EIP_AUTO_OPEN, DEFAULT_LOGIN_DOMAIN, DEFAULT_PORT,
@@ -10,6 +11,7 @@ use std::sync::Mutex;
 use thiserror::Error;
 
 const SETTINGS_FILE_NAME: &str = "gui_settings.json";
+const MAX_SETTINGS_FILE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum SettingsError {
@@ -26,6 +28,7 @@ pub enum SettingsError {
 #[derive(Debug)]
 pub struct UserSettingsStore {
     path: PathBuf,
+    legacy_path: Option<PathBuf>,
     lock: Mutex<()>,
 }
 
@@ -48,16 +51,44 @@ impl UserSettingsStore {
     pub fn new(app_dir: impl AsRef<Path>) -> Self {
         Self {
             path: app_dir.as_ref().join(SETTINGS_FILE_NAME),
+            legacy_path: None,
+            lock: Mutex::new(()),
+        }
+    }
+
+    /// Store settings in `data_dir` while transparently falling back to
+    /// `legacy_dir/gui_settings.json` on first load for in-place upgrades.
+    pub fn with_legacy_dir(data_dir: impl AsRef<Path>, legacy_dir: impl AsRef<Path>) -> Self {
+        let path = data_dir.as_ref().join(SETTINGS_FILE_NAME);
+        let legacy = legacy_dir.as_ref().join(SETTINGS_FILE_NAME);
+        let legacy_path = (legacy != path).then_some(legacy);
+        Self {
+            path,
+            legacy_path,
             lock: Mutex::new(()),
         }
     }
 
     pub fn load(&self) -> Result<LaunchOptions, SettingsError> {
         let _guard = self.lock.lock().expect("settings mutex poisoned");
-        let data = match fs::read(&self.path) {
+        let mut loaded_from_legacy = false;
+        let data = match read_private_for_user(&self.path, MAX_SETTINGS_FILE_BYTES) {
             Ok(d) => d,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Ok(default_launch_options())
+                if let Some(ref legacy) = self.legacy_path {
+                    match read_private_for_user(legacy, MAX_SETTINGS_FILE_BYTES) {
+                        Ok(d) => {
+                            loaded_from_legacy = true;
+                            d
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            return Ok(default_launch_options())
+                        }
+                        Err(e) => return Err(SettingsError::Read(e)),
+                    }
+                } else {
+                    return Ok(default_launch_options());
+                }
             }
             Err(err) => return Err(SettingsError::Read(err)),
         };
@@ -82,15 +113,48 @@ impl UserSettingsStore {
         if !has_process_proxy_processes {
             options.process_proxy_processes = default_process_proxy_processes();
         }
+        if loaded_from_legacy {
+            if let Ok(payload) = serde_json::to_vec_pretty(&options) {
+                match write_private_for_user(&self.path, &payload) {
+                    Ok(()) => self.remove_legacy_file(),
+                    Err(err) => log::warn!(
+                        "failed to migrate settings to {}: {err}",
+                        self.path.display()
+                    ),
+                }
+            }
+        }
         Ok(options)
     }
 
     pub fn save(&self, options: LaunchOptions) -> Result<(), SettingsError> {
         let _guard = self.lock.lock().expect("settings mutex poisoned");
-        let prepared = apply_fixed_defaults(normalize_launch_options(options));
+        let prepared = prepare_options(options);
         let payload = serde_json::to_vec_pretty(&prepared).map_err(SettingsError::Marshal)?;
-        write_private(&self.path, &payload).map_err(SettingsError::Write)
+        write_private_for_user(&self.path, &payload).map_err(SettingsError::Write)?;
+        self.remove_legacy_file();
+        Ok(())
     }
+
+    fn remove_legacy_file(&self) {
+        let Some(ref legacy) = self.legacy_path else {
+            return;
+        };
+        if let Err(err) = fs::remove_file(legacy) {
+            if err.kind() != io::ErrorKind::NotFound {
+                log::warn!(
+                    "failed to remove legacy settings file {}: {err}",
+                    legacy.display()
+                );
+            }
+        }
+    }
+}
+
+/// Normalize user-provided options and reapply fixed VPN defaults so callers
+/// (settings API, proxy start, persistence) agree on the effective values.
+pub fn prepare_options(options: LaunchOptions) -> LaunchOptions {
+    apply_fixed_defaults(normalize_launch_options(options))
 }
 
 fn apply_fixed_defaults(mut options: LaunchOptions) -> LaunchOptions {
@@ -102,24 +166,6 @@ fn apply_fixed_defaults(mut options: LaunchOptions) -> LaunchOptions {
     options.login_domain = DEFAULT_LOGIN_DOMAIN.into();
     options.client_data_file = DEFAULT_CLIENT_DATA_FILE.into();
     options
-}
-
-#[cfg(unix)]
-fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(data)
-}
-
-#[cfg(not(unix))]
-fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
-    fs::write(path, data)
 }
 
 #[cfg(test)]

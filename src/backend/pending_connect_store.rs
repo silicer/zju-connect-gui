@@ -1,3 +1,4 @@
+use crate::backend::fs_util::{read_private_for_user, write_private_for_user};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -8,6 +9,7 @@ use thiserror::Error;
 
 const PENDING_CONNECT_FILE_NAME: &str = "gui_pending_connect.json";
 const PENDING_CONNECT_MAX_AGE: Duration = Duration::minutes(5);
+const MAX_PENDING_CONNECT_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Error)]
 pub enum PendingConnectError {
@@ -52,18 +54,23 @@ impl PendingConnectStore {
             created_at: Utc::now(),
         };
         let payload = serde_json::to_vec(&state).map_err(PendingConnectError::Encode)?;
-        write_private(&self.path, &payload).map_err(PendingConnectError::Write)
+        write_private_for_user(&self.path, &payload).map_err(PendingConnectError::Write)
     }
 
     pub fn has_resume_connect(&self) -> Result<bool, PendingConnectError> {
         let _guard = self.lock.lock().expect("pending connect mutex poisoned");
-        let data = match fs::read(&self.path) {
+        let data = match read_private_for_user(&self.path, MAX_PENDING_CONNECT_BYTES) {
             Ok(d) => d,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(err) => return Err(PendingConnectError::Read(err)),
         };
-        let state: PendingConnectState =
-            serde_json::from_slice(&data).map_err(PendingConnectError::Decode)?;
+        let state: PendingConnectState = match serde_json::from_slice(&data) {
+            Ok(state) => state,
+            Err(err) => {
+                let _ = fs::remove_file(&self.path);
+                return Err(PendingConnectError::Decode(err));
+            }
+        };
         let age = Utc::now().signed_duration_since(state.created_at);
         // Treat both too-old and future (clock-skewed) timestamps as stale.
         if age > PENDING_CONNECT_MAX_AGE || age < -PENDING_CONNECT_MAX_AGE {
@@ -85,24 +92,6 @@ impl PendingConnectStore {
             Err(err) => Err(PendingConnectError::Clear(err)),
         }
     }
-}
-
-#[cfg(unix)]
-fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    use std::io::Write;
-    file.write_all(data)
-}
-
-#[cfg(not(unix))]
-fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
-    fs::write(path, data)
 }
 
 #[cfg(test)]
@@ -161,5 +150,17 @@ mod tests {
 
         assert!(!store.has_resume_connect().unwrap());
         assert!(!tmp.path().join(PENDING_CONNECT_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn pending_connect_store_removes_corrupt_marker_on_decode_error() {
+        let tmp = tempdir().unwrap();
+        let store = PendingConnectStore::new(tmp.path());
+        let marker = tmp.path().join(PENDING_CONNECT_FILE_NAME);
+        fs::write(&marker, b"{not valid json").unwrap();
+
+        let err = store.has_resume_connect().unwrap_err();
+        assert!(matches!(err, PendingConnectError::Decode(_)));
+        assert!(!marker.exists());
     }
 }

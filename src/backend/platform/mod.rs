@@ -33,8 +33,8 @@ mod windows_impl;
 #[cfg(windows)]
 pub use windows_impl::{
     acquire_single_instance, escape_arg, init_console_for_signaling, is_process_elevated,
-    relaunch_self_elevated, signal_child_to_quit, spawn_unelevated, wait_for_process_exit,
-    SingleInstanceGuard,
+    relaunch_self_elevated, signal_child_to_quit, spawn_unelevated, spawn_unelevated_and_wait,
+    wait_for_process_exit, SingleInstanceGuard,
 };
 
 #[cfg(unix)]

@@ -26,20 +26,35 @@ pub fn relaunch_self_elevated(_args: &[String]) -> Result<(), ElevationError> {
     Err(ElevationError::Unsupported)
 }
 
-/// Polls /proc/<pid> for existence. Linux-only convenience.
+/// Polls whether `pid` is still alive using `kill(pid, 0)` (works on Linux and macOS).
 pub fn wait_for_process_exit(pid: u32, timeout: Duration) -> Result<(), WaitError> {
+    use nix::errno::Errno;
+    use nix::sys::signal::kill;
+    use nix::unistd::Pid;
+
+    if pid == 0 || pid > i32::MAX as u32 {
+        return Ok(());
+    }
+    let target = Pid::from_raw(pid as i32);
     let deadline = std::time::Instant::now() + timeout;
-    let proc_path = Path::new("/proc").join(pid.to_string());
-    while std::time::Instant::now() < deadline {
-        if !proc_path.exists() {
-            return Ok(());
+    loop {
+        match kill(target, None) {
+            Err(Errno::ESRCH) => return Ok(()),
+            Ok(()) | Err(Errno::EPERM) => {}
+            Err(err) => {
+                return Err(WaitError::Io(std::io::Error::other(format!(
+                    "kill(0) failed: {err}"
+                ))));
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(WaitError::Timeout);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    Err(WaitError::Timeout)
 }
 
-/// Send SIGINT to the child process group. Returns Ok if the signal could be queued;
+/// Send SIGINT to the child PID. Returns Ok if the signal could be queued;
 /// the caller is responsible for waiting for the process to actually exit.
 pub fn signal_child_to_quit(child: &Child) -> std::io::Result<()> {
     use nix::sys::signal::{kill, Signal};
@@ -71,11 +86,54 @@ pub struct SingleInstanceGuard {
 pub fn acquire_single_instance(
     lock_path: &Path,
 ) -> Result<SingleInstanceGuard, SingleInstanceError> {
-    let file = OpenOptions::new()
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // `mode(0o644)` so a later non-elevated launch can still open the file
+    // read-only after an elevated run created it (see the fallback below);
+    // the file lives in the per-user `0o700` data directory, so it is not
+    // exposed to other local users by being group/other-readable.
+    let file = match OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
-        .open(lock_path)?;
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(lock_path)
+    {
+        Ok(file) => {
+            // When running elevated, only hand ownership back if the opened
+            // descriptor is a single-link regular file owned by root or the
+            // invoking user (preventing hardlink-based fchown abuse).
+            if unsafe { libc::geteuid() == 0 } {
+                use std::os::unix::fs::MetadataExt;
+                if let (Some((uid, gid)), Ok(meta)) =
+                    (crate::backend::fs_util::invoking_uid_gid(), file.metadata())
+                {
+                    if meta.file_type().is_file()
+                        && meta.nlink() == 1
+                        && (meta.uid() == 0 || meta.uid() == uid)
+                    {
+                        let rc = unsafe { libc::fchown(file.as_raw_fd(), uid, gid) };
+                        if rc != 0 {
+                            log::warn!(
+                                "could not restore ownership of {} to uid {uid}: {}",
+                                lock_path.display(),
+                                std::io::Error::last_os_error()
+                            );
+                        }
+                    }
+                }
+            }
+            file
+        }
+        // A prior elevated run may have left `instance.lock` owned by root;
+        // `flock(2)` works on a read-only descriptor when readable.
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(lock_path)?,
+        Err(err) => return Err(SingleInstanceError::Io(err)),
+    };
     let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if ret == 0 {
         return Ok(SingleInstanceGuard { _file: file });

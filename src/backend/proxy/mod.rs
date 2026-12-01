@@ -8,6 +8,7 @@ pub mod windivert;
 mod manager;
 
 pub use manager::{
-    EipOpener, InputKind, ProxyEvent, ProxyManager, ProxyManagerConfig, ProxyState, StartError,
-    StateSnapshot, StopError, SubmitInputError, UiBridge,
+    cleanup_stale_child_configs, EipOpener, InputKind, ProxyEvent, ProxyManager,
+    ProxyManagerConfig, ProxyState, StartError, StateSnapshot, StopError, SubmitInputError,
+    UiBridge,
 };

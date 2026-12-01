@@ -4,7 +4,7 @@ use crate::backend::proxy::captcha::{
     encode_captcha, monitor_captcha_file, poll_for_stable_captcha,
 };
 use crate::backend::proxy::logs::{
-    classify_prompt, consume_stream, is_route_added, is_vpn_started, DetectedPrompt,
+    classify_prompt, consume_stream, is_route_added, is_vpn_started, DetectedPrompt, LineOrigin,
 };
 use crate::backend::proxy::perproc::{self, is_active as perproc_is_active, PerProcProxy};
 use crate::backend::proxy::readiness::{check_tcp_connect, readiness_dial_address};
@@ -30,6 +30,43 @@ const MIN_EIP_AUTO_OPEN_DELAY: Duration = Duration::from_secs(3);
 const MAX_EIP_AUTO_OPEN_DELAY: Duration = Duration::from_secs(5);
 const STOP_GRACE_PERIOD: Duration = Duration::from_secs(5);
 const CAPTCHA_FILE_NAME: &str = "gui_captcha.png";
+
+/// File that carries the VPN password to the child, passed as `--config`.
+///
+/// Deliberately not `gui_settings.json`: that is the user's own store and lives
+/// between runs. This file exists only for the lifetime of a session and is
+/// deleted as soon as the child exits, because the password must not sit in argv
+/// (world-readable via `/proc/<pid>/cmdline`, `ps`, WMI) and should not sit on
+/// disk any longer than the child needs it.
+const CHILD_CONFIG_PREFIX: &str = "gui_child.";
+const CHILD_CONFIG_SUFFIX: &str = ".toml";
+
+fn child_config_path_for(app_dir: &Path, generation: u64) -> PathBuf {
+    app_dir.join(format!(
+        "{CHILD_CONFIG_PREFIX}{generation}.{:016x}{CHILD_CONFIG_SUFFIX}",
+        rand::random::<u64>()
+    ))
+}
+
+/// Remove leftover private child config files from previous crashed runs
+/// (including the legacy fixed `gui_child.toml` name). Call only at startup
+/// before any session is active.
+pub fn cleanup_stale_child_configs(app_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(app_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name == "gui_child.toml"
+            || (name.starts_with(CHILD_CONFIG_PREFIX) && name.ends_with(CHILD_CONFIG_SUFFIX))
+        {
+            remove_child_config(&entry.path());
+        }
+    }
+}
 
 /// Events the proxy manager emits to the UI side. The UI converts these into Slint
 /// model updates / dialog spawns / status messages.
@@ -192,11 +229,13 @@ struct State {
     session_active: bool,
     awaiting: Option<String>,
     captcha_polling: bool,
-    /// Session generation that owns the in-flight captcha poll task; the task
-    /// only clears `captcha_polling` if it still owns the flag.
-    captcha_poll_gen: u64,
+    /// Monotonic sequence number for the active captcha poll task; bumped on
+    /// every start and cancel so a cancelled poll within the same session
+    /// generation can never overwrite a newer captcha.
+    captcha_poll_seq: u64,
     captcha_poll_handle: Option<JoinHandle<()>>,
     captcha_path: PathBuf,
+    pending_captcha_base64: Option<String>,
     eip_options: LaunchOptions,
     /// One-shot latch for the automatic EIP open: it flips to `true` only after
     /// the browser was actually launched and is **never** cleared again for the
@@ -243,9 +282,10 @@ impl State {
             session_active: false,
             awaiting: None,
             captcha_polling: false,
-            captcha_poll_gen: 0,
+            captcha_poll_seq: 0,
             captcha_poll_handle: None,
             captcha_path: PathBuf::new(),
+            pending_captcha_base64: None,
             eip_options: LaunchOptions::default(),
             eip_opened: false,
             last_options: LaunchOptions::default(),
@@ -289,6 +329,7 @@ impl State {
             handle.abort();
         }
         self.captcha_polling = false;
+        self.captcha_poll_seq = self.captcha_poll_seq.wrapping_add(1);
     }
 
     /// Record a per-process proxy failure for the UI, logging it at the same time.
@@ -337,13 +378,15 @@ struct Inner {
 
 impl Inner {
     fn emit_event(&self, event: ProxyEvent) {
-        if let Some(ui) = self.ui.lock().expect("ui mutex poisoned").as_ref() {
+        let ui = self.ui.lock().expect("ui mutex poisoned").clone();
+        if let Some(ui) = ui {
             ui.emit_event(event);
         }
     }
 
     fn show_window(&self) {
-        if let Some(ui) = self.ui.lock().expect("ui mutex poisoned").as_ref() {
+        let ui = self.ui.lock().expect("ui mutex poisoned").clone();
+        if let Some(ui) = ui {
             ui.show_window();
         }
     }
@@ -355,6 +398,11 @@ impl Inner {
     fn emit_state(self: &Arc<Self>, state: ProxyState, message: Option<String>) {
         let payload = {
             let s = self.state.lock().expect("state mutex poisoned");
+            if (state != ProxyState::Stopped && !s.session_active)
+                || (state == ProxyState::Stopped && s.session_active)
+            {
+                return;
+            }
             ProxyEvent::State {
                 state,
                 awaiting: s.awaiting.clone(),
@@ -376,6 +424,11 @@ impl Inner {
     ) {
         let payload = {
             let s = self.state.lock().expect("state mutex poisoned");
+            if (state != ProxyState::Stopped && !s.session_active)
+                || (state == ProxyState::Stopped && s.session_active)
+            {
+                return;
+            }
             ProxyEvent::State {
                 state,
                 awaiting: s.awaiting.clone(),
@@ -431,12 +484,31 @@ impl ProxyManager {
     /// the interceptor, the relay listener and the VPN client behind.
     pub fn needs_cleanup(&self) -> bool {
         let state = self.inner.state.lock().expect("state mutex poisoned");
-        state.session_active || state.child_pid.is_some() || state.process_proxy.is_some()
+        state.session_active
+            || state.child_pid.is_some()
+            || state.process_proxy.is_some()
+            || state.process_proxy_handle.is_some()
+    }
+
+    pub fn pending_captcha_base64(&self) -> Option<String> {
+        self.inner
+            .state
+            .lock()
+            .expect("state mutex poisoned")
+            .pending_captcha_base64
+            .clone()
     }
 
     pub fn start(&self, options: LaunchOptions) -> Result<(), StartError> {
         use crate::backend::launch_options::normalize_launch_options;
         let mut options = normalize_launch_options(options);
+        // Validate the *user-supplied* form first: `client_data_file` is stored
+        // relative (see `settings_store`) and `validate()` rejects absolute
+        // paths and `..` traversal so a crafted setting cannot point the child
+        // at an arbitrary location. Only after that passes is the relative name
+        // resolved against `app_dir` — validating afterwards would reject every
+        // start, because by then the field is absolute by construction.
+        options.validate().map_err(StartError::Validation)?;
         if !Path::new(&options.client_data_file).is_absolute() {
             options.client_data_file = self
                 .inner
@@ -445,7 +517,6 @@ impl ProxyManager {
                 .to_string_lossy()
                 .into_owned();
         }
-        options.validate().map_err(StartError::Validation)?;
 
         // TUN mode and per-process proxying both need privileged kernel access:
         // a WinDivert handle on Windows, BPF program attachment on Linux.
@@ -471,14 +542,17 @@ impl ProxyManager {
             );
         }
 
-        // Acquire session_active and bump generation atomically.
-        let leftover = {
+        // Bump generation and take any leftover interceptor before tearing it
+        // down outside the lock.
+        let (expected_gen, leftover) = {
             let mut state = self.inner.state.lock().expect("state mutex poisoned");
             if state.child_pid.is_some() {
                 return Err(StartError::AlreadyRunning);
             }
             state.retry_generation = state.retry_generation.wrapping_add(1);
+            let gen_now = state.retry_generation;
             state.cancel_retry();
+            state.cancel_readiness();
             state.cancel_delayed_eip();
             // Defensive: a previous session that ended without `stop()` (an exit
             // while awaiting input, a failed start) must not leave an interceptor
@@ -486,8 +560,11 @@ impl ProxyManager {
             // a process list that may have been edited since, and point it at a
             // SOCKS5 listener that is about to be replaced.
             (
-                state.process_proxy.take(),
-                state.process_proxy_handle.take(),
+                gen_now,
+                (
+                    state.process_proxy.take(),
+                    state.process_proxy_handle.take(),
+                ),
             )
         };
         stop_process_proxy(leftover.0, leftover.1);
@@ -496,8 +573,19 @@ impl ProxyManager {
 
         let generation = {
             let mut state = self.inner.state.lock().expect("state mutex poisoned");
+            // Re-validate after re-acquiring the lock: a concurrent `stop()` or
+            // `start()` may have superseded our generation while we waited on
+            // `stop_process_proxy`.
+            if state.child_pid.is_some() {
+                return Err(StartError::AlreadyRunning);
+            }
+            if state.retry_generation != expected_gen {
+                return Err(StartError::SessionStopped);
+            }
             state.captcha_path = captcha_path.clone();
-            state.eip_options = options.clone();
+            let mut eip_options = options.clone();
+            eip_options.password.clear();
+            state.eip_options = eip_options;
             // Note: eip_opened is deliberately NOT reset here. The automatic
             // open happens once per GUI process, not once per connection, so
             // stopping and connecting again must not reopen the portal.
@@ -507,6 +595,7 @@ impl ProxyManager {
             state.session_active = true;
             state.retry_attempt = 0;
             state.awaiting = None;
+            state.pending_captcha_base64 = None;
             state.cancel_captcha_poll();
             // One per user-requested session; an automatic reconnect must not
             // change it, or an in-flight proxy start would consider itself stale.
@@ -543,7 +632,10 @@ impl ProxyManager {
             }
             state.session_active = false;
             state.awaiting = None;
+            state.pending_captcha_base64 = None;
             state.cancel_captcha_poll();
+            state.last_options.password.clear();
+            state.eip_options.password.clear();
             state.child_pid = None;
             sync_vpn_pid(&state);
             state.stdin_tx = None;
@@ -572,9 +664,24 @@ impl ProxyManager {
         if !bin_path.exists() {
             return Err(StartError::BinaryMissing(bin_path));
         }
+        let _ = std::fs::remove_file(&captcha_path);
+        // The password goes in a private file, not argv (see
+        // `child_config_path_for` and `LaunchOptions::write_private_config`). The
+        // name is unique per attempt so a losing concurrent `start()` deletes only
+        // its own file, never the winner's.
+        let child_config_path = child_config_path_for(&self.inner.app_dir, generation);
+        if let Err(err) = options.write_private_config(&child_config_path) {
+            return Err(StartError::Spawn(std::io::Error::other(format!(
+                "failed to write the private child config {}: {err}",
+                child_config_path.display()
+            ))));
+        }
+
         let mut command = tokio::process::Command::new(&bin_path);
         command
             .args(options.build_args(captcha_path.to_string_lossy().as_ref()))
+            .arg("--config")
+            .arg(&child_config_path)
             .current_dir(&self.inner.app_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -585,7 +692,10 @@ impl ProxyManager {
             // and only falls back to start_kill on grace-period expiry.
             .kill_on_drop(true);
         configure_child_process(&mut command);
-        let mut child = command.spawn().map_err(StartError::Spawn)?;
+        let mut child = command.spawn().map_err(|err| {
+            remove_child_config(&child_config_path);
+            StartError::Spawn(err)
+        })?;
         let pid = child.id();
 
         let stdout = child.stdout.take().expect("piped stdout");
@@ -606,6 +716,7 @@ impl ProxyManager {
             // child here and reports SessionStopped.
             if spawn_guard_violated(&state, generation) {
                 let _ = child.start_kill();
+                remove_child_config(&child_config_path);
                 return Err(StartError::SessionStopped);
             }
             state.child_pid = pid;
@@ -629,6 +740,7 @@ impl ProxyManager {
             stdin_rx,
             stop_rx,
             captcha_for_supervise,
+            child_config_path,
             generation,
         ));
 
@@ -652,7 +764,10 @@ impl ProxyManager {
             state.ready = false;
             state.ready_wait_gen = 0;
             state.awaiting = None;
+            state.pending_captcha_base64 = None;
             state.cancel_captcha_poll();
+            state.last_options.password.clear();
+            state.eip_options.password.clear();
             // A stopped session has no per-process verdict: leaving the last
             // session's failure in place would keep `/api/status` reporting it, and
             // the UI would warn about a proxy that is not even supposed to run.
@@ -737,11 +852,24 @@ impl ProxyManager {
                 }
             }
             let tx = state.stdin_tx.clone().ok_or(SubmitInputError::NotRunning)?;
+            if tx.is_closed() {
+                return Err(SubmitInputError::NotRunning);
+            }
+            // Clear awaiting while still holding the lock so two concurrent
+            // submissions cannot both pass the kind check, then remove the old
+            // captcha file BEFORE sending input to the child so a fast retry
+            // cannot have its newly written captcha deleted.
+            let was_captcha = state.awaiting.as_deref() == Some("captcha");
+            let captcha_path = was_captcha.then(|| state.captcha_path.clone());
+            state.awaiting = None;
+            state.pending_captcha_base64 = None;
+            state.cancel_captcha_poll();
+            drop(state);
+            if let Some(path) = captcha_path {
+                let _ = std::fs::remove_file(path);
+            }
             tx.send(value.to_string())
                 .map_err(|_| SubmitInputError::NotRunning)?;
-            // Clear awaiting while still holding the lock so two concurrent
-            // submissions cannot both pass the kind check.
-            state.awaiting = None;
         }
         inner.emit_state(ProxyState::Running, None);
         Ok(())
@@ -788,6 +916,24 @@ pub struct StateSnapshot {
     pub process_proxy_error: Option<String>,
 }
 
+/// Delete the private child config, tolerating the "already gone" case.
+///
+/// Called after the child exits (every exit path) and when a session loses the
+/// registration race before the child is supervised. A leftover file is not a
+/// security hole — it is `0o600` / user-only-DACL and overwritten by the next
+/// session — but it does keep the password on disk, so removal failures other
+/// than "not found" are logged rather than ignored.
+fn remove_child_config(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => log::warn!(
+            "failed to remove the private child config {}: {err}",
+            path.display()
+        ),
+    }
+}
+
 fn binary_path_under(app_dir: &Path) -> PathBuf {
     if cfg!(target_os = "windows") {
         app_dir.join("bin").join("zju-connect.exe")
@@ -822,24 +968,25 @@ async fn supervise_child(
     mut stdin_rx: mpsc::UnboundedReceiver<String>,
     stop_rx: oneshot::Receiver<()>,
     captcha_path: PathBuf,
+    child_config_path: PathBuf,
     generation: u64,
 ) {
     // Stdout / stderr readers
     let stdout_inner = inner.clone();
-    let stdout_task: JoinHandle<std::io::Result<()>> = tokio::spawn(async move {
+    let mut stdout_task: JoinHandle<std::io::Result<()>> = tokio::spawn(async move {
         consume_stream(
             stdout,
-            |line| handle_log_line(&stdout_inner, line),
+            |line, origin| handle_log_line(&stdout_inner, line, origin),
             |partial| handle_partial_line(&stdout_inner, partial),
         )
         .await
     });
 
     let stderr_inner = inner.clone();
-    let stderr_task: JoinHandle<std::io::Result<()>> = tokio::spawn(async move {
+    let mut stderr_task: JoinHandle<std::io::Result<()>> = tokio::spawn(async move {
         consume_stream(
             stderr,
-            |line| handle_log_line(&stderr_inner, line),
+            |line, origin| handle_log_line(&stderr_inner, line, origin),
             |partial| handle_partial_line(&stderr_inner, partial),
         )
         .await
@@ -889,9 +1036,25 @@ async fn supervise_child(
     };
 
     captcha_task.abort();
-    let _ = stdout_task.await;
-    let _ = stderr_task.await;
-    drop(stdin_task);
+    stdin_task.abort();
+    if tokio::time::timeout(Duration::from_secs(1), &mut stdout_task)
+        .await
+        .is_err()
+    {
+        stdout_task.abort();
+    }
+    if tokio::time::timeout(Duration::from_secs(1), &mut stderr_task)
+        .await
+        .is_err()
+    {
+        stderr_task.abort();
+    }
+
+    // The child has exited, so nothing needs the password on disk any more. Done
+    // here rather than in `handle_process_exit` so every exit path (clean stop,
+    // crash, kill) removes it exactly once.
+    remove_child_config(&child_config_path);
+    let _ = std::fs::remove_file(inner.app_dir.join("gui_captcha.png"));
 
     {
         let mut state = inner.state.lock().expect("state mutex poisoned");
@@ -906,13 +1069,21 @@ async fn supervise_child(
     handle_process_exit(inner, exit_status, generation).await;
 }
 
-fn handle_log_line(inner: &Arc<Inner>, line: &str) {
+fn handle_log_line(inner: &Arc<Inner>, line: &str, origin: LineOrigin) {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return;
     }
     inner.emit_log(trimmed);
-    detect_prompt_and_react(inner, trimmed);
+    // A line that only repeats bytes already reported through the partial-line
+    // path has had prompt detection run on it: the raw child output usually
+    // prints the prompt without a trailing newline and then waits, so the bytes
+    // arrive through `on_partial` first and through `on_line` only when the user
+    // answers. Detecting again there would immediately re-open the modal for a
+    // prompt that was just satisfied.
+    if origin == LineOrigin::New {
+        detect_prompt_and_react(inner, trimmed);
+    }
 
     // Readiness wiring depends on the active mode.
     let (tun_mode, http_bind) = {
@@ -958,9 +1129,14 @@ fn request_input(inner: Arc<Inner>, kind: InputKind, prompt: &str) {
     let kind_str = kind.as_str();
     let changed = {
         let mut state = inner.state.lock().expect("state mutex poisoned");
+        if !state.session_active || state.ready {
+            return;
+        }
         let already = state.awaiting.as_deref() == Some(kind_str);
         if !already {
             state.awaiting = Some(kind_str.to_string());
+            state.pending_captcha_base64 = None;
+            state.cancel_captcha_poll();
         }
         !already
     };
@@ -976,91 +1152,107 @@ fn request_input(inner: Arc<Inner>, kind: InputKind, prompt: &str) {
 }
 
 fn request_captcha(inner: Arc<Inner>) {
-    let captcha_path = {
+    {
         let mut state = inner.state.lock().expect("state mutex poisoned");
-        let already = state.awaiting.as_deref() == Some("captcha");
-        if !already {
-            state.awaiting = Some("captcha".to_string());
-        }
-        if state.captcha_polling {
+        if !state.session_active
+            || state.ready
+            || state.captcha_polling
+            || matches!(state.awaiting.as_deref(), Some("sms" | "callback"))
+        {
             return;
         }
+        state.awaiting = Some("captcha".to_string());
+        state.pending_captcha_base64 = None;
         state.captcha_polling = true;
-        state.captcha_poll_gen = state.retry_generation;
-        state.captcha_path.clone()
-    };
-    inner.emit_state(ProxyState::Awaiting, None);
-
-    let inner_for_poll = inner.clone();
-    let handle = inner.runtime.spawn(async move {
-        match poll_for_stable_captcha(&captcha_path).await {
-            Ok(Some(bytes)) => {
-                // The session may have ended while we were polling (stop(), or
-                // the child exited), or a newer session may have taken over;
-                // never surface a captcha for a session we don't own.
-                let session_still_active = {
-                    let state = inner_for_poll.state.lock().expect("state mutex poisoned");
-                    state.session_active && state.captcha_poll_gen == state.retry_generation
-                };
-                if session_still_active {
+        state.captcha_poll_seq = state.captcha_poll_seq.wrapping_add(1);
+        let poll_seq = state.captcha_poll_seq;
+        let captcha_path = state.captcha_path.clone();
+        let inner_for_poll = inner.clone();
+        let handle = inner.runtime.spawn(async move {
+            match poll_for_stable_captcha(&captcha_path).await {
+                Ok(Some(bytes)) => {
                     let encoded = encode_captcha(&bytes);
-                    inner_for_poll.show_window();
-                    inner_for_poll.emit_event(ProxyEvent::NeedCaptcha {
-                        base64: encoded,
-                        updated_at_ms: chrono::Utc::now().timestamp_millis(),
-                    });
+                    // The session may have ended while we were polling (stop(), or
+                    // the child exited), a newer poll may have superseded us, or
+                    // the prompt may have already been answered; never surface a
+                    // captcha unless this exact poll still owns the slot.
+                    let should_surface = {
+                        let mut state = inner_for_poll.state.lock().expect("state mutex poisoned");
+                        if state.session_active
+                            && state.captcha_poll_seq == poll_seq
+                            && state.awaiting.as_deref() == Some("captcha")
+                        {
+                            state.pending_captcha_base64 = Some(encoded.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_surface {
+                        inner_for_poll.show_window();
+                        inner_for_poll.emit_event(ProxyEvent::NeedCaptcha {
+                            base64: encoded,
+                            updated_at_ms: chrono::Utc::now().timestamp_millis(),
+                        });
+                    }
+                }
+                _ => {
+                    let mut state = inner_for_poll.state.lock().expect("state mutex poisoned");
+                    if state.session_active
+                        && state.captcha_poll_seq == poll_seq
+                        && state.awaiting.as_deref() == Some("captcha")
+                    {
+                        state.awaiting = None;
+                        state.pending_captcha_base64 = None;
+                        drop(state);
+                        inner_for_poll.emit_state(ProxyState::Running, None);
+                    }
                 }
             }
-            _ => {
-                let mut state = inner_for_poll.state.lock().expect("state mutex poisoned");
-                if state.session_active && state.captcha_poll_gen == state.retry_generation {
-                    state.awaiting = None;
-                    drop(state);
-                    inner_for_poll.emit_state(ProxyState::Awaiting, None);
-                }
+            let mut state = inner_for_poll.state.lock().expect("state mutex poisoned");
+            // Only clear the flag if this task still owns it.
+            if state.captcha_poll_seq == poll_seq {
+                state.captcha_polling = false;
             }
-        }
-        let mut state = inner_for_poll.state.lock().expect("state mutex poisoned");
-        // Only clear the flag if this task still owns it (a newer session may
-        // have started its own poll while we were finishing).
-        if state.captcha_poll_gen == state.retry_generation {
-            state.captcha_polling = false;
-        }
-    });
-    let mut state = inner.state.lock().expect("state mutex poisoned");
-    state.captcha_poll_handle = Some(handle);
+        });
+        state.captcha_poll_handle = Some(handle);
+    }
+    inner.emit_state(ProxyState::Awaiting, None);
 }
 
 fn begin_http_ready_wait(inner: Arc<Inner>, bind: String) {
-    let generation = {
+    let dial = readiness_dial_address(&bind);
+    let immediate_gen = {
         let mut state = inner.state.lock().expect("state mutex poisoned");
         if !state.session_active || state.ready || state.ready_wait_gen == state.retry_generation {
             return;
         }
         state.ready_wait_gen = state.retry_generation;
-        state.retry_generation
-    };
-    let dial = readiness_dial_address(&bind);
-    if dial.is_empty() {
-        mark_ready(inner, generation);
-        return;
-    }
-    let inner_for_wait = inner.clone();
-    let handle = inner.runtime.spawn(async move {
-        loop {
-            if !should_continue_ready_wait(&inner_for_wait, generation) {
-                return;
-            }
-            if check_tcp_connect(&dial, HTTP_READY_DIAL_TIMEOUT).await {
-                mark_ready(inner_for_wait.clone(), generation);
-                return;
-            }
-            tokio::time::sleep(HTTP_READY_POLL_INTERVAL).await;
+        let generation = state.retry_generation;
+        if dial.is_empty() {
+            Some(generation)
+        } else {
+            let inner_for_wait = inner.clone();
+            let handle = inner.runtime.spawn(async move {
+                loop {
+                    if !should_continue_ready_wait(&inner_for_wait, generation) {
+                        return;
+                    }
+                    if check_tcp_connect(&dial, HTTP_READY_DIAL_TIMEOUT).await {
+                        mark_ready(inner_for_wait.clone(), generation);
+                        return;
+                    }
+                    tokio::time::sleep(HTTP_READY_POLL_INTERVAL).await;
+                }
+            });
+            state.cancel_readiness();
+            state.readiness_handle = Some(handle);
+            None
         }
-    });
-    let mut state = inner.state.lock().expect("state mutex poisoned");
-    state.cancel_readiness();
-    state.readiness_handle = Some(handle);
+    };
+    if let Some(generation) = immediate_gen {
+        mark_ready(inner, generation);
+    }
 }
 
 fn should_continue_ready_wait(inner: &Arc<Inner>, generation: u64) -> bool {
@@ -1080,6 +1272,9 @@ fn mark_ready(inner: Arc<Inner>, generation: u64) {
         state.ready = true;
         state.ready_wait_gen = 0;
         state.retry_attempt = 0;
+        state.awaiting = None;
+        state.pending_captcha_base64 = None;
+        state.cancel_captcha_poll();
         (
             state.eip_options.eip_auto_open && !state.eip_opened,
             perproc_is_active(&state.eip_options),
@@ -1133,10 +1328,11 @@ fn proxy_already_installed(state: &State) -> bool {
 
 fn schedule_delayed_eip_open(inner: Arc<Inner>, generation: u64) {
     let delay = clamp_eip_open_delay((inner.config.eip_auto_open_delay)());
-    let options = {
-        let state = inner.state.lock().expect("state mutex poisoned");
-        state.eip_options.clone()
-    };
+    let mut state = inner.state.lock().expect("state mutex poisoned");
+    if state.retry_generation != generation || !state.session_active || !state.ready {
+        return;
+    }
+    let options = state.eip_options.clone();
     let inner_for_open = inner.clone();
     let handle = inner.runtime.spawn(async move {
         tokio::time::sleep(delay).await;
@@ -1155,11 +1351,8 @@ fn schedule_delayed_eip_open(inner: Arc<Inner>, generation: u64) {
         // session drops during the delay (or the opener fails), eip_opened
         // stays false and the next successful reconnect retries the open.
         let mut state = inner_for_open.state.lock().expect("state mutex poisoned");
-        if state.retry_generation == generation && state.session_active && state.ready {
-            state.eip_opened = true;
-        }
+        state.eip_opened = true;
     });
-    let mut state = inner.state.lock().expect("state mutex poisoned");
     state.cancel_delayed_eip();
     state.delayed_eip = Some(handle);
 }
@@ -1181,9 +1374,10 @@ async fn handle_process_exit(
 ) {
     // After exit, decide whether to retry, surface a blocked-awaiting message, or
     // simply transition to stopped.
-    let (action, teardown) = {
+    let (action, retry_gen, teardown) = {
         let mut state = inner.state.lock().expect("state mutex poisoned");
         let action = decide_exit_action(&mut state, generation);
+        let retry_gen = state.retry_generation;
         // The two terminal branches end the session without going through `stop()`,
         // so the per-process proxy has to be taken out here: `stop()` is not the only
         // way out. Leaving it installed would keep WinDivert/eBPF hijacking the
@@ -1200,7 +1394,7 @@ async fn handle_process_exit(
         } else {
             None
         };
-        (action, teardown)
+        (action, retry_gen, teardown)
     };
 
     if let Some((proxy, handle)) = teardown {
@@ -1229,7 +1423,9 @@ async fn handle_process_exit(
             );
         }
         ExitAction::ScheduleRetry => {
-            let (attempt, delay) = schedule_retry(inner.clone());
+            let Some((attempt, delay)) = schedule_retry(inner.clone(), retry_gen) else {
+                return;
+            };
             let exit_descr = match exit_status {
                 Ok(status) => format!("{status}"),
                 Err(err) => format!("{err}"),
@@ -1284,6 +1480,7 @@ fn decide_exit_action(state: &mut State, generation: u64) -> ExitAction {
     }
     state.cancel_delayed_eip();
     state.cancel_captcha_poll();
+    state.pending_captcha_base64 = None;
     state.ready = false;
     // `eip_opened` is never cleared here: the automatic EIP open is a
     // once-per-GUI-process event, so neither a stop, nor an awaiting block, nor
@@ -1291,12 +1488,16 @@ fn decide_exit_action(state: &mut State, generation: u64) -> ExitAction {
     if !state.session_active {
         state.ready_wait_gen = 0;
         state.retry_attempt = 0;
+        state.last_options.password.clear();
+        state.eip_options.password.clear();
         ExitAction::EmitStopped
     } else if let Some(reason) = state.awaiting.clone() {
         state.session_active = false;
         state.awaiting = None;
         state.ready_wait_gen = 0;
         state.retry_attempt = 0;
+        state.last_options.password.clear();
+        state.eip_options.password.clear();
         ExitAction::AwaitingBlocked(reason)
     } else {
         state.retry_generation = state.retry_generation.wrapping_add(1);
@@ -1304,33 +1505,34 @@ fn decide_exit_action(state: &mut State, generation: u64) -> ExitAction {
     }
 }
 
-fn schedule_retry(inner: Arc<Inner>) -> (u32, Duration) {
-    let (attempt, delay, generation) = {
-        let mut state = inner.state.lock().expect("state mutex poisoned");
-        state.retry_attempt = state.retry_attempt.saturating_add(1);
-        let attempt = state.retry_attempt;
-        let delay = next_retry_delay(
-            attempt,
-            inner.config.retry_base_delay,
-            inner.config.retry_max_delay,
-            inner.config.retry_jitter,
-        );
-        (attempt, delay, state.retry_generation)
-    };
+fn schedule_retry(inner: Arc<Inner>, expected_generation: u64) -> Option<(u32, Duration)> {
+    let mut state = inner.state.lock().expect("state mutex poisoned");
+    if !state.session_active || state.retry_generation != expected_generation {
+        return None;
+    }
+    state.retry_attempt = state.retry_attempt.saturating_add(1);
+    let attempt = state.retry_attempt;
+    let delay = next_retry_delay(
+        attempt,
+        inner.config.retry_base_delay,
+        inner.config.retry_max_delay,
+        inner.config.retry_jitter,
+    );
+    let generation = state.retry_generation;
     let inner_for_timer = inner.clone();
     let handle = inner.runtime.spawn(async move {
         tokio::time::sleep(delay).await;
         run_retry_attempt(inner_for_timer, generation).await;
     });
-    let mut state = inner.state.lock().expect("state mutex poisoned");
     state.cancel_retry();
     state.retry_handle = Some(handle);
-    (attempt, delay)
+    Some((attempt, delay))
 }
 
 async fn run_retry_attempt(inner: Arc<Inner>, generation: u64) {
+    let captcha_path = inner.app_dir.join(CAPTCHA_FILE_NAME);
     let options = {
-        let state = inner.state.lock().expect("state mutex poisoned");
+        let mut state = inner.state.lock().expect("state mutex poisoned");
         if generation != state.retry_generation
             || !state.session_active
             || state.awaiting.is_some()
@@ -1338,23 +1540,15 @@ async fn run_retry_attempt(inner: Arc<Inner>, generation: u64) {
         {
             return;
         }
-        state.last_options.clone()
+        let options = state.last_options.clone();
+        state.captcha_path = captcha_path.clone();
+        let mut eip_options = options.clone();
+        eip_options.password.clear();
+        state.eip_options = eip_options;
+        // Note: eip_opened is deliberately NOT reset here either — the
+        // automatic open is once per GUI process, not once per reconnect.
+        options
     };
-
-    // Re-validate before announcing: a stop() may have landed between the
-    // guard lock and this point, and announcing Connecting after Stopped
-    // would leave the UI stuck on "正在重新连接..." while the session is
-    // actually stopped.
-    let still_valid = {
-        let state = inner.state.lock().expect("state mutex poisoned");
-        generation == state.retry_generation
-            && state.session_active
-            && state.awaiting.is_none()
-            && state.child_pid.is_none()
-    };
-    if !still_valid {
-        return;
-    }
 
     inner.emit_state(ProxyState::Connecting, Some("正在重新连接...".into()));
 
@@ -1363,21 +1557,15 @@ async fn run_retry_attempt(inner: Arc<Inner>, generation: u64) {
     let manager = ProxyManager {
         inner: inner.clone(),
     };
-    let captcha_path = inner.app_dir.join(CAPTCHA_FILE_NAME);
-    {
-        let mut state = inner.state.lock().expect("state mutex poisoned");
-        state.captcha_path = captcha_path.clone();
-        state.eip_options = options.clone();
-        // Note: eip_opened is deliberately NOT reset here either — the
-        // automatic open is once per GUI process, not once per reconnect.
-    }
     if let Err(err) = manager.spawn_child(options, captcha_path, generation) {
         if matches!(err, StartError::SessionStopped) {
             // The session ended (stop) or a newer session/start took over
             // while we were spawning; step aside — the winner owns the state.
             return;
         }
-        let (attempt, delay) = schedule_retry(inner.clone());
+        let Some((attempt, delay)) = schedule_retry(inner.clone(), generation) else {
+            return;
+        };
         inner.emit_log(format!(
             "[reconnect] retry start failed: {err}; retrying in {} (attempt {attempt})",
             format_retry_delay(delay)
@@ -2202,5 +2390,132 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn needs_cleanup_sees_in_flight_process_proxy_handle() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let manager = ProxyManager::new(PathBuf::from("/tmp"), rt.handle().clone());
+        assert!(!manager.needs_cleanup());
+
+        let handle = rt.spawn(std::future::pending::<()>());
+        {
+            let mut state = manager.inner.state.lock().unwrap();
+            state.process_proxy_handle = Some(handle);
+        }
+        assert!(manager.needs_cleanup());
+
+        let handle = manager
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .process_proxy_handle
+            .take();
+        if let Some(h) = handle {
+            h.abort();
+        }
+        assert!(!manager.needs_cleanup());
+    }
+
+    #[test]
+    fn schedule_retry_rejects_generation_mismatch() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let manager = ProxyManager::new(PathBuf::from("/tmp"), rt.handle().clone());
+        {
+            let mut state = manager.inner.state.lock().unwrap();
+            state.session_active = true;
+            state.retry_generation = 5;
+        }
+        assert!(schedule_retry(manager.inner.clone(), 4).is_none());
+        assert!(manager.inner.state.lock().unwrap().retry_handle.is_none());
+
+        let scheduled = schedule_retry(manager.inner.clone(), 5);
+        assert!(matches!(scheduled, Some((1, _))));
+        let mut state = manager.inner.state.lock().unwrap();
+        assert!(state.retry_handle.is_some());
+        state.cancel_retry();
+    }
+
+    #[test]
+    fn pending_captcha_base64_lifecycle_clears_on_submit_and_stop() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let manager = ProxyManager::new(PathBuf::from("/tmp"), rt.handle().clone());
+        assert_eq!(manager.pending_captcha_base64(), None);
+
+        let (tx, _rx) = mpsc::unbounded_channel::<String>();
+        {
+            let mut state = manager.inner.state.lock().unwrap();
+            state.session_active = true;
+            state.awaiting = Some("captcha".to_string());
+            state.pending_captcha_base64 = Some("aGk=".to_string());
+            state.stdin_tx = Some(tx);
+        }
+        assert_eq!(manager.pending_captcha_base64().as_deref(), Some("aGk="));
+
+        manager.submit_input("ABCD", Some("captcha")).unwrap();
+        assert_eq!(manager.pending_captcha_base64(), None);
+
+        {
+            let mut state = manager.inner.state.lock().unwrap();
+            state.session_active = true;
+            state.awaiting = Some("captcha".to_string());
+            state.pending_captcha_base64 = Some("bG9s".to_string());
+            state.last_options.password = "secret".to_string();
+            state.eip_options.password = "secret".to_string();
+        }
+        manager.stop().unwrap();
+        assert_eq!(manager.pending_captcha_base64(), None);
+        let state = manager.inner.state.lock().unwrap();
+        assert!(state.last_options.password.is_empty());
+        assert!(state.eip_options.password.is_empty());
+    }
+
+    #[test]
+    fn child_config_path_is_unique_and_cleanup_removes_stale_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let p1 = child_config_path_for(dir.path(), 1);
+        let p2 = child_config_path_for(dir.path(), 1);
+        assert_ne!(p1, p2);
+
+        let legacy = dir.path().join("gui_child.toml");
+        let keep = dir.path().join("gui_settings.json");
+        std::fs::write(&p1, "password = \"a\"\n").unwrap();
+        std::fs::write(&legacy, "password = \"b\"\n").unwrap();
+        std::fs::write(&keep, "{}").unwrap();
+
+        cleanup_stale_child_configs(dir.path());
+
+        assert!(!p1.exists());
+        assert!(!legacy.exists());
+        assert!(keep.exists());
+    }
+
+    #[test]
+    fn terminal_exit_and_failed_start_clear_in_memory_passwords() {
+        let mut state = state_with_session(1);
+        state.awaiting = Some("sms".into());
+        state.last_options.password = "secret".into();
+        state.eip_options.password = "secret".into();
+        assert!(matches!(
+            decide_exit_action(&mut state, 1),
+            ExitAction::AwaitingBlocked(_)
+        ));
+        assert!(state.last_options.password.is_empty());
+        assert!(state.eip_options.password.is_empty());
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let manager = ProxyManager::new(PathBuf::from("/tmp"), rt.handle().clone());
+        {
+            let mut state = manager.inner.state.lock().unwrap();
+            state.session_active = true;
+            state.retry_generation = 3;
+            state.last_options.password = "secret".into();
+            state.eip_options.password = "secret".into();
+        }
+        manager.cleanup_failed_start(3);
+        let state = manager.inner.state.lock().unwrap();
+        assert!(state.last_options.password.is_empty());
+        assert!(state.eip_options.password.is_empty());
     }
 }

@@ -52,7 +52,7 @@ pub fn default_jitter(delay: Duration, _attempt: u32) -> Duration {
     if jittered <= 0 {
         return RETRY_FLOOR;
     }
-    Duration::from_nanos(jittered as u64)
+    Duration::from_nanos(u64::try_from(jittered).unwrap_or(u64::MAX))
 }
 
 pub fn no_jitter(delay: Duration, _attempt: u32) -> Duration {
@@ -62,7 +62,7 @@ pub fn no_jitter(delay: Duration, _attempt: u32) -> Duration {
 pub fn format_retry_delay(delay: Duration) -> String {
     let total_seconds = (delay.as_secs_f64()).round() as u64;
     if total_seconds == 0 {
-        return format!("{:?}", delay);
+        return "不到 1 秒".to_string();
     }
     if total_seconds < 60 {
         return format!("{total_seconds} 秒");
@@ -144,6 +144,7 @@ mod tests {
 
     #[test]
     fn format_retry_delay_humanized() {
+        assert_eq!(format_retry_delay(Duration::from_millis(200)), "不到 1 秒");
         assert_eq!(format_retry_delay(Duration::from_secs(1)), "1 秒");
         assert_eq!(format_retry_delay(Duration::from_secs(45)), "45 秒");
         assert_eq!(format_retry_delay(Duration::from_secs(60)), "1 分钟");

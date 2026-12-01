@@ -54,6 +54,7 @@ pub struct PacketInfo {
     pub source_port: u16,
     pub destination_port: u16,
     pub tcp_flags: u8,
+    pub tcp_seq: u32,
 }
 
 impl Default for PacketInfo {
@@ -69,6 +70,7 @@ impl Default for PacketInfo {
             source_port: 0,
             destination_port: 0,
             tcp_flags: 0,
+            tcp_seq: 0,
         }
     }
 }
@@ -114,6 +116,10 @@ fn be16(p: &[u8], at: usize) -> u16 {
     u16::from_be_bytes([p[at], p[at + 1]])
 }
 
+fn be32(p: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes([p[at], p[at + 1], p[at + 2], p[at + 3]])
+}
+
 fn put16(p: &mut [u8], at: usize, value: u16) {
     p[at..at + 2].copy_from_slice(&value.to_be_bytes());
 }
@@ -124,6 +130,12 @@ fn skip_v6_extensions(packet: &[u8], total: usize) -> Option<(u8, usize)> {
     let mut offset = 40usize;
     while matches!(next, 0 | 43 | 60) {
         if offset + 8 > total {
+            return None;
+        }
+        // RFC 8200 §8.1: a Routing Header with Segments Left > 0 changes the
+        // final destination used in the transport pseudo-header checksum, so
+        // rewriting/reflecting such a packet would corrupt it.
+        if next == 43 && packet[offset + 3] != 0 {
             return None;
         }
         let following = packet[offset];
@@ -139,10 +151,13 @@ fn skip_v6_extensions(packet: &[u8], total: usize) -> Option<(u8, usize)> {
 /// Parse an unfragmented TCP packet. Fragments and other protocols yield `None`.
 pub fn parse(packet: &[u8]) -> Option<PacketInfo> {
     let info = parse_ip(packet)?;
+    parse_tcp_from_ip(packet, info)
+}
+
+fn parse_tcp_from_ip(packet: &[u8], mut info: PacketInfo) -> Option<PacketInfo> {
     if info.protocol != PROTO_TCP {
         return None;
     }
-    let mut info = info;
     let segment = info.total_len - info.transport_offset;
     if segment < 20 {
         return None;
@@ -153,6 +168,7 @@ pub fn parse(packet: &[u8]) -> Option<PacketInfo> {
     }
     info.source_port = be16(packet, info.transport_offset);
     info.destination_port = be16(packet, info.transport_offset + 2);
+    info.tcp_seq = be32(packet, info.transport_offset + 4);
     info.tcp_flags = packet[info.transport_offset + 13];
     Some(info)
 }
@@ -165,6 +181,10 @@ pub fn parse(packet: &[u8]) -> Option<PacketInfo> {
 /// makes `is_new_connection()` false — a datagram never opens a connection.
 pub fn parse_udp(packet: &[u8]) -> Option<PacketInfo> {
     let info = parse_ip(packet)?;
+    parse_udp_from_ip(packet, info)
+}
+
+fn parse_udp_from_ip(packet: &[u8], mut info: PacketInfo) -> Option<PacketInfo> {
     if info.protocol != PROTO_UDP {
         return None;
     }
@@ -174,7 +194,6 @@ pub fn parse_udp(packet: &[u8]) -> Option<PacketInfo> {
     if segment < 8 {
         return None;
     }
-    let mut info = info;
     info.source_port = be16(packet, info.transport_offset);
     info.destination_port = be16(packet, info.transport_offset + 2);
     // Reject a length field that disagrees with the IP header: a datagram whose
@@ -191,9 +210,10 @@ pub fn parse_udp(packet: &[u8]) -> Option<PacketInfo> {
 /// The Windows capture path needs the protocol before it can decide anything, so
 /// it uses this instead of the TCP-only [`parse`].
 pub fn parse_any(packet: &[u8]) -> Option<PacketInfo> {
-    match parse_ip(packet)?.protocol {
-        PROTO_TCP => parse(packet),
-        PROTO_UDP => parse_udp(packet),
+    let info = parse_ip(packet)?;
+    match info.protocol {
+        PROTO_TCP => parse_tcp_from_ip(packet, info),
+        PROTO_UDP => parse_udp_from_ip(packet, info),
         _ => None,
     }
 }
@@ -363,8 +383,10 @@ pub fn verify_checksums(packet: &[u8], info: &PacketInfo) -> bool {
     if !info.is_v6 && fold(sum(&packet[..info.ip_header_len], 0)) != 0xFFFF {
         return false;
     }
+    // RFC 768 allows a zero UDP checksum on IPv4 ("not computed"), whereas
+    // RFC 8200 §8.1 forbids omitting the UDP checksum on IPv6.
     if info.is_udp() && be16(packet, info.transport_offset + 6) == 0 {
-        return true;
+        return !info.is_v6;
     }
     transport_checksum(packet, info) == 0
 }
@@ -410,7 +432,12 @@ pub fn build_tcp_segment(
     }
     let ip_header_len = if is_v6 { 40 } else { 20 };
     let total = ip_header_len + 20 + payload.len();
-    if total > u16::MAX as usize {
+    let exceeds_limit = if is_v6 {
+        total - ip_header_len > u16::MAX as usize
+    } else {
+        total > u16::MAX as usize
+    };
+    if exceeds_limit {
         return None;
     }
     let mut packet = vec![0u8; total];
@@ -460,6 +487,7 @@ pub fn build_tcp_segment(
         source_port,
         destination_port,
         tcp_flags: flags,
+        tcp_seq: seq,
     };
     update_checksums(&mut packet, &info);
     Some(packet)
@@ -483,7 +511,12 @@ pub fn build_udp_datagram(
     }
     let ip_header_len = if is_v6 { 40 } else { 20 };
     let total = ip_header_len + 8 + payload.len();
-    if total > u16::MAX as usize {
+    let exceeds_limit = if is_v6 {
+        total - ip_header_len > u16::MAX as usize
+    } else {
+        total > u16::MAX as usize
+    };
+    if exceeds_limit {
         return None;
     }
     let mut packet = vec![0u8; total];
@@ -526,6 +559,9 @@ pub fn build_udp_datagram(
         source_port,
         destination_port,
         tcp_flags: 0,
+        // UDP carries no TCP sequence number; the field only exists because
+        // `PacketInfo` is shared by both parsers.
+        tcp_seq: 0,
     };
     update_checksums(&mut packet, &info);
     Some(packet)
@@ -946,5 +982,30 @@ mod tests {
         assert_eq!(be16(&packet, 2) as usize, packet.len());
         let repaired = parse(&packet).expect("parses");
         assert!(verify_checksums(&packet, &repaired));
+    }
+
+    #[test]
+    fn ipv6_udp_zero_checksum_is_rejected_even_when_sum_folds_to_ffff() {
+        // Craft an IPv6 UDP datagram whose checksum field is 0x0000 and whose
+        // 2-byte payload makes the one's-complement sum fold to 0xFFFF (so
+        // `transport_checksum` returns 0). RFC 8200 §8.1 still forbids 0x0000.
+        let mut packet = udp_v6(
+            Ipv6Addr::LOCALHOST,
+            50002,
+            "2001:db8::1".parse().unwrap(),
+            53,
+            &[0, 0],
+        );
+        let info = parse_udp(&packet).expect("parses");
+        put16(&mut packet, info.transport_offset + 6, 0);
+        let needed = !fold(transport_sum(&packet, &info));
+        put16(&mut packet, info.transport_offset + 8, needed);
+
+        assert_eq!(transport_checksum(&packet, &info), 0);
+        assert!(!verify_checksums(&packet, &info));
+
+        // Representing the same checksum as 0xFFFF per RFC 8200 / RFC 768 is valid.
+        put16(&mut packet, info.transport_offset + 6, 0xFFFF);
+        assert!(verify_checksums(&packet, &info));
     }
 }

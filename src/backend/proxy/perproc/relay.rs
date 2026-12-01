@@ -139,6 +139,7 @@ pub struct NatEntry {
     /// path; [`NatEntry::closed_age`] turns it back into an age.
     closed_after_ms: AtomicU64,
     state: AtomicU8,
+    syn_seq: Option<u32>,
 }
 
 impl NatEntry {
@@ -151,7 +152,21 @@ impl NatEntry {
             created: Instant::now(),
             closed_after_ms: AtomicU64::new(0),
             state: AtomicU8::new(STATE_PENDING),
+            syn_seq: None,
         }
+    }
+
+    pub fn with_syn_seq(mut self, seq: u32) -> Self {
+        self.syn_seq = Some(seq);
+        self
+    }
+
+    pub fn is_expired_pending(&self) -> bool {
+        self.state_code() == STATE_PENDING && self.age() >= PENDING_TIMEOUT
+    }
+
+    pub fn matches_syn_seq(&self, seq: u32) -> bool {
+        self.syn_seq.is_none_or(|recorded| recorded == seq)
     }
 
     pub fn process_name(&self) -> &str {
@@ -242,6 +257,84 @@ pub enum InsertOutcome {
     AlreadyTracked,
 }
 
+/// Hard upper bound on tracked NAT entries so a SYN flood cannot grow the
+/// table without limit between periodic sweeps.
+const MAX_NAT_ENTRIES: usize = 8192;
+
+fn sweep_entries(entries: &mut HashMap<NatKey, Arc<NatEntry>>) -> usize {
+    let before = entries.len();
+    entries.retain(|_, entry| match entry.state_code() {
+        STATE_CLOSED => entry
+            .closed_age()
+            .is_some_and(|closed| closed < CLOSED_GRACE),
+        STATE_PENDING => entry.age() < PENDING_TIMEOUT,
+        // STATE_ACCEPTED: never evict on age.
+        _ => true,
+    });
+    before - entries.len()
+}
+
+fn enforce_nat_capacity(entries: &mut HashMap<NatKey, Arc<NatEntry>>) {
+    if entries.len() < MAX_NAT_ENTRIES {
+        return;
+    }
+    sweep_entries(entries);
+    if entries.len() < MAX_NAT_ENTRIES {
+        return;
+    }
+    // Evict a small batch (up to 64 entries) when full so sustained SYN bursts
+    // do not rescan all `MAX_NAT_ENTRIES` entries on every single insert.
+    // Prefer the earliest-closed `STATE_CLOSED` entries (largest `closed_age`),
+    // then the oldest `STATE_PENDING` entries; live accepted flows stay intact.
+    const EVICT_BATCH: usize = 64;
+    let target_len = MAX_NAT_ENTRIES.saturating_sub(EVICT_BATCH);
+    let need = entries.len().saturating_sub(target_len);
+
+    let mut closed_victims: Vec<(NatKey, Duration)> = entries
+        .iter()
+        .filter(|(_, e)| e.state_code() == STATE_CLOSED)
+        .map(|(k, e)| (*k, e.closed_age().unwrap_or_default()))
+        .collect();
+    closed_victims.sort_by_key(|&(_, age)| std::cmp::Reverse(age));
+    let mut removed = 0usize;
+    for (key, _) in closed_victims.into_iter().take(need) {
+        entries.remove(&key);
+        removed += 1;
+    }
+    if removed < need {
+        let mut pending_victims: Vec<(NatKey, Instant)> = entries
+            .iter()
+            .filter(|(_, e)| e.state_code() == STATE_PENDING)
+            .map(|(k, e)| (*k, e.created))
+            .collect();
+        pending_victims.sort_by_key(|(_, created)| *created);
+        for (key, _) in pending_victims.into_iter().take(need - removed) {
+            entries.remove(&key);
+            removed += 1;
+        }
+    }
+    if removed < need {
+        // Every entry is `STATE_ACCEPTED`: the semaphore bounds how many of those
+        // can exist, but a future change to that limit (or a permit leaked by a
+        // panicking task) must not turn the table into an unbounded allocation. The
+        // oldest live flows are the least likely to still be transferring, so they
+        // go first — and loudly, because killing a live connection is a real
+        // regression compared with every path above.
+        let mut live_victims: Vec<(NatKey, Instant)> =
+            entries.iter().map(|(k, e)| (*k, e.created)).collect();
+        live_victims.sort_by_key(|(_, created)| *created);
+        let extra = (need - removed).min(live_victims.len());
+        if extra > 0 {
+            log::warn!(
+                "per-process relay: NAT table full of live connections; dropping the {extra} oldest"
+            );
+        }
+        for (key, _) in live_victims.into_iter().take(extra) {
+            entries.remove(&key);
+        }
+    }
+}
+
 /// The redirect table kept by packet-capture platforms (Windows).
 ///
 /// A plain `RwLock<HashMap>` is enough: the packet thread inserts a handful of
@@ -262,6 +355,9 @@ impl NatTable {
     /// old decision is exactly the ProxyBridge bug this design avoids.
     pub fn insert(&self, entry: Arc<NatEntry>) -> Arc<NatEntry> {
         let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        if !guard.contains_key(&entry.key) {
+            enforce_nat_capacity(&mut guard);
+        }
         if let Some(previous) = guard.insert(entry.key, entry.clone()) {
             if !previous.is_closed() {
                 previous.mark_closed();
@@ -286,12 +382,21 @@ impl NatTable {
     pub fn insert_if_absent(&self, entry: Arc<NatEntry>) -> InsertOutcome {
         let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.get(&entry.key) {
-            if !existing.is_closed() && existing.target.port == entry.target.port {
+            let state = existing.state_code();
+            let expired_pending = state == STATE_PENDING && existing.age() >= PENDING_TIMEOUT;
+            if state != STATE_CLOSED
+                && !expired_pending
+                && existing.target.ip == entry.target.ip
+                && existing.target.port == entry.target.port
+            {
                 return InsertOutcome::AlreadyTracked;
             }
-            if !existing.is_closed() {
+            if state != STATE_CLOSED {
                 existing.mark_closed();
             }
+        }
+        if !guard.contains_key(&entry.key) {
+            enforce_nat_capacity(&mut guard);
         }
         guard.insert(entry.key, entry);
         InsertOutcome::Installed
@@ -364,16 +469,7 @@ impl NatTable {
     /// grace period has passed since it closed.
     pub fn sweep(&self) -> usize {
         let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
-        let before = guard.len();
-        guard.retain(|_, entry| match entry.state_code() {
-            STATE_CLOSED => entry
-                .closed_age()
-                .is_some_and(|closed| closed < CLOSED_GRACE),
-            STATE_PENDING => entry.age() < PENDING_TIMEOUT,
-            // STATE_ACCEPTED: never evict on age.
-            _ => true,
-        });
-        before - guard.len()
+        sweep_entries(&mut guard)
     }
 
     /// Forget everything (session teardown).
@@ -482,10 +578,16 @@ impl RelayObserver for NoopObserver {
     fn log(&self, _message: String) {}
 }
 
+/// Upper bound on concurrent TCP flows accepted by the relay so a local flood
+/// or misconfiguration cannot exhaust file descriptors.
+const MAX_CONCURRENT_CONNECTIONS: usize = 1024;
+
 struct RelayInner {
+    relay_port: u16,
     resolver: Arc<dyn FlowResolver>,
     proxy: Proxy,
     observer: Arc<dyn RelayObserver>,
+    conn_limit: Arc<tokio::sync::Semaphore>,
     /// Cancellation for the accept loop *and* every in-flight splice.
     ///
     /// `watch` rather than `Notify`: a task that starts after `stop()` must still
@@ -657,9 +759,11 @@ impl Relay {
 
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let inner = Arc::new(RelayInner {
+            relay_port: port,
             resolver: resolver.clone(),
             proxy,
             observer,
+            conn_limit: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
             shutdown,
         });
         let tasks: Vec<_> = listeners
@@ -797,13 +901,38 @@ async fn shutdown_stopped(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
 
 async fn accept_loop(listener: TcpListener, inner: Arc<RelayInner>) {
     let mut shutdown = inner.shutdown.subscribe();
+    let mut last_limit_log: Option<Instant> = None;
     loop {
         tokio::select! {
             biased;
             _ = shutdown_stopped(&mut shutdown) => break,
             accepted = listener.accept() => match accepted {
                 Ok((stream, peer)) => {
-                    tokio::spawn(handle_client(stream, peer, inner.clone()));
+                    match inner.conn_limit.clone().try_acquire_owned() {
+                        Ok(permit) => {
+                            tokio::spawn(handle_client(stream, peer, inner.clone(), permit));
+                        }
+                        Err(_) => {
+                            if let Ok(local) = stream.local_addr() {
+                                let key = NatKey::from_accepted(local, peer);
+                                if let Some(entry) = inner.resolver.accept(key, local, peer) {
+                                    entry.mark_closed();
+                                    inner.resolver.finish(&entry);
+                                }
+                            }
+                            let should_log = last_limit_log
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+                            if should_log {
+                                last_limit_log = Some(Instant::now());
+                                inner.observer.log(format!(
+                                    "per-process relay: rejected connection from {peer} \
+                                     (at {MAX_CONCURRENT_CONNECTIONS} concurrent connection limit)"
+                                ));
+                            }
+                            reset_on_close(&stream);
+                            drop(stream);
+                        }
+                    }
                 }
                 Err(err) => {
                     inner
@@ -816,7 +945,70 @@ async fn accept_loop(listener: TcpListener, inner: Arc<RelayInner>) {
     }
 }
 
-async fn handle_client(client: TcpStream, peer: SocketAddr, inner: Arc<RelayInner>) {
+pub(crate) fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+fn is_self_or_proxy_target(
+    target: &Target,
+    relay_port: u16,
+    local_ip: IpAddr,
+    proxy_addr: Option<SocketAddr>,
+) -> bool {
+    let canon_target = canonical_ip(target.ip);
+    let canon_local = canonical_ip(local_ip);
+    let host_trimmed = target
+        .host
+        .as_deref()
+        .map(|h| h.trim().trim_end_matches('.'))
+        .map(|h| {
+            h.strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(h)
+        });
+    let host_ip = host_trimmed.and_then(|h| h.parse::<IpAddr>().ok().map(canonical_ip));
+    let host_is_local = host_trimmed.is_some_and(|h| {
+        h.eq_ignore_ascii_case("localhost")
+            || (h.len() > ".localhost".len()
+                && h[h.len() - ".localhost".len()..].eq_ignore_ascii_case(".localhost"))
+    }) || host_ip
+        .is_some_and(|ip| ip == canon_local || ip.is_loopback() || ip.is_unspecified());
+    if target.port == relay_port
+        && (host_is_local
+            || canon_target == canon_local
+            || canon_target.is_loopback()
+            || canon_target.is_unspecified())
+    {
+        return true;
+    }
+    if let Some(p) = proxy_addr {
+        let canon_proxy = canonical_ip(p.ip());
+        if target.port == p.port()
+            && (host_is_local
+                || host_ip == Some(canon_proxy)
+                || canon_target == canon_proxy
+                || (canon_proxy.is_unspecified()
+                    && (canon_target == canon_local
+                        || canon_target.is_loopback()
+                        || canon_target.is_unspecified()))
+                || (canon_proxy.is_loopback()
+                    && (canon_target.is_loopback() || canon_target.is_unspecified())))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+async fn handle_client(
+    client: TcpStream,
+    peer: SocketAddr,
+    inner: Arc<RelayInner>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) {
     let mut shutdown = inner.shutdown.subscribe();
     let local = match client.local_addr() {
         Ok(local) => local,
@@ -828,11 +1020,28 @@ async fn handle_client(client: TcpStream, peer: SocketAddr, inner: Arc<RelayInne
         // the platform lost the mapping. Refusing loudly is better than proxying
         // an unknown connection to an unknown destination.
         inner.observer.flow_refused(local, peer);
+        reset_on_close(&client);
         drop(client);
         return;
     };
 
     let _ = client.set_nodelay(true);
+
+    if is_self_or_proxy_target(
+        &entry.target,
+        inner.relay_port,
+        local.ip(),
+        inner.proxy.addr,
+    ) {
+        inner.observer.log(format!(
+            "per-process relay: refused self-loop connection to {}",
+            entry.target
+        ));
+        entry.mark_closed();
+        reset_on_close(&client);
+        inner.resolver.finish(&entry);
+        return;
+    }
 
     if entry.route == Route::Proxy {
         inner.observer.flow_opened(&entry);
@@ -842,6 +1051,9 @@ async fn handle_client(client: TcpStream, peer: SocketAddr, inner: Arc<RelayInne
         biased;
         _ = shutdown_stopped(&mut shutdown) => {
             entry.mark_closed();
+            if entry.route == Route::Proxy {
+                inner.observer.flow_closed(&entry, 0, 0);
+            }
             inner.resolver.finish(&entry);
             return;
         }
@@ -872,6 +1084,9 @@ async fn handle_client(client: TcpStream, peer: SocketAddr, inner: Arc<RelayInne
         biased;
         _ = shutdown_stopped(&mut shutdown) => {
             entry.mark_closed();
+            if entry.route == Route::Proxy {
+                inner.observer.flow_closed(&entry, 0, 0);
+            }
             inner.resolver.finish(&entry);
             return;
         }
@@ -911,7 +1126,7 @@ async fn connect_upstream(proxy: &Proxy, entry: &NatEntry) -> Result<TcpStream, 
         Route::Proxy => socks5::connect(proxy, &entry.target).await,
         Route::Direct => {
             let addr = crate::backend::proxy::perproc::socks5::socket_addr(
-                entry.target.ip,
+                canonical_ip(entry.target.ip),
                 entry.target.port,
             );
             match tokio::time::timeout(DIRECT_CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
@@ -930,14 +1145,33 @@ fn reset_on_close(stream: &TcpStream) {
     let _ = socket2::SockRef::from(stream).set_linger(Some(Duration::ZERO));
 }
 
+fn enable_keepalive(stream: &TcpStream, ka: &socket2::TcpKeepalive) {
+    let sock = socket2::SockRef::from(stream);
+    let _ = sock.set_keepalive(true);
+    let _ = sock.set_tcp_keepalive(ka);
+}
+
 async fn splice(mut client: TcpStream, mut upstream: TcpStream) -> std::io::Result<(u64, u64)> {
-    // `copy_bidirectional` finishes both directions as soon as either side is
-    // done with a half-close, and returns an error instead of hanging when the
-    // connection is reset. The hand-rolled version this replaces waited for the
-    // other direction forever on a RST, leaking the task, both sockets and the
-    // table entry until the session ended.
-    let (up, down) = tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
-    Ok((up, down))
+    // Enable TCP keepalive so silently dropped half-closed peers are eventually
+    // reaped instead of holding the task and NAT entry open indefinitely.
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(10));
+    enable_keepalive(&client, &ka);
+    enable_keepalive(&upstream, &ka);
+    match tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
+        Ok((up, down)) => Ok((up, down)),
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            ) {
+                reset_on_close(&client);
+                reset_on_close(&upstream);
+            }
+            Err(err)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1368,5 +1602,127 @@ mod tests {
         assert!(matches!(result, Ok(0) | Err(_)), "app must see the failure");
         assert_eq!(recorder.failed.load(Ordering::Relaxed), 1);
         relay.stop();
+    }
+
+    #[test]
+    fn self_or_proxy_target_canonicalizes_v4_mapped_and_wildcards() {
+        let local_v4: IpAddr = "192.168.1.10".parse().unwrap();
+        let proxy_loopback = Some("127.0.0.1:1080".parse().unwrap());
+        let proxy_wildcard = Some("0.0.0.0:1080".parse().unwrap());
+        let check = |ip: &str, port: u16, proxy: Option<SocketAddr>| {
+            let target = Target::new(ip.parse().unwrap(), port);
+            is_self_or_proxy_target(&target, 40000, local_v4, proxy)
+        };
+
+        // IPv4-mapped IPv6 loopback and unspecified targeting relay port.
+        assert!(check("::ffff:127.0.0.1", 40000, proxy_loopback));
+        assert!(check("::ffff:0.0.0.0", 40000, proxy_loopback));
+
+        // Non-loopback local_ip targeting relay port (plain IPv4 and IPv4-mapped IPv6).
+        assert!(check("192.168.1.10", 40000, proxy_loopback));
+        assert!(check("::ffff:192.168.1.10", 40000, proxy_loopback));
+        assert!(!check("10.1.2.3", 40000, proxy_loopback));
+
+        // Wildcard proxy_addr (0.0.0.0:1080) rejects loopback/mapped-loopback on port 1080,
+        // while allowing unrelated remote hosts on port 1080.
+        assert!(check("127.0.0.1", 1080, proxy_wildcard));
+        assert!(check("::ffff:127.0.0.1", 1080, proxy_wildcard));
+        assert!(!check("10.1.2.3", 1080, proxy_wildcard));
+    }
+    #[test]
+    fn nat_table_enforces_capacity_cap() {
+        let table = NatTable::new();
+        for i in 0..MAX_NAT_ENTRIES {
+            let key = NatKey::new(
+                "127.0.0.1".parse().unwrap(),
+                "10.0.0.1".parse().unwrap(),
+                (i + 1) as u16,
+            );
+            let e = entry(key, 3389, "mstsc.exe", Route::Proxy);
+            if i == 0 {
+                e.mark_closed();
+            }
+            table.insert(e);
+        }
+        assert_eq!(table.len(), MAX_NAT_ENTRIES);
+        let closed_key = NatKey::new("127.0.0.1".parse().unwrap(), "10.0.0.1".parse().unwrap(), 1);
+
+        let extra_key = NatKey::new(
+            "127.0.0.1".parse().unwrap(),
+            "10.0.0.2".parse().unwrap(),
+            60000,
+        );
+        table.insert(entry(extra_key, 443, "mstsc.exe", Route::Proxy));
+        // A full table evicts a batch rather than a single entry, so one insert
+        // frees headroom for the next 63 SYNs instead of rescanning all
+        // `MAX_NAT_ENTRIES` entries under the write lock on every packet.
+        assert!(table.len() < MAX_NAT_ENTRIES);
+        assert!(table.get(&extra_key).is_some());
+        // The only closed entry is evicted first: it is the earliest-closed one
+        // and closed flows are the ones whose trailing packets matter least.
+        assert!(table.get(&closed_key).is_none());
+    }
+
+    #[test]
+    fn syn_seq_matching_tells_a_retransmission_from_a_recycled_port() {
+        // A client that RSTs and immediately reconnects reuses the same 4-tuple
+        // with a different initial sequence number. Reflecting the new SYN as if
+        // it were a retransmission would leave the fresh connection waiting on a
+        // relay accept that can never happen, so the sequence number is the only
+        // signal that separates the two cases.
+        let key = NatKey::from_accepted(
+            "192.168.1.10:34010".parse().unwrap(),
+            "10.1.2.3:50000".parse().unwrap(),
+        );
+        let tracked = NatEntry::new(
+            key,
+            Target::new("10.1.2.3".parse().unwrap(), 443),
+            Route::Proxy,
+            Some("chrome.exe".to_string()),
+        )
+        .with_syn_seq(1000);
+        assert!(
+            tracked.matches_syn_seq(1000),
+            "same seq is a retransmission"
+        );
+        assert!(
+            !tracked.matches_syn_seq(2000),
+            "new seq is a new connection"
+        );
+
+        // Entries created without a recorded sequence (UDP flows, tests) fall
+        // back to the old behaviour rather than rejecting every packet.
+        let untracked = entry(key, 443, "chrome.exe", Route::Proxy);
+        assert!(untracked.matches_syn_seq(0));
+        assert!(untracked.matches_syn_seq(12345));
+    }
+
+    #[test]
+    fn expired_pending_entries_are_not_treated_as_live() {
+        let key = NatKey::from_accepted(
+            "192.168.1.10:34010".parse().unwrap(),
+            "10.1.2.3:50000".parse().unwrap(),
+        );
+        // Fresh entry: not expired, so a retransmitted SYN keeps it alive.
+        let pending = entry(key, 443, "chrome.exe", Route::Proxy);
+        assert!(!pending.is_expired_pending());
+        assert!(!pending.is_accepted());
+        assert!(!pending.is_closed());
+
+        // Age it past the pending timeout. `created` is a plain field in this
+        // module, so a test can rewind it instead of sleeping for the timeout.
+        let mut aged = NatEntry::new(
+            key,
+            Target::new("10.1.2.3".parse().unwrap(), 443),
+            Route::Proxy,
+            None,
+        );
+        aged.created = Instant::now() - (PENDING_TIMEOUT + Duration::from_secs(1));
+        assert!(aged.is_expired_pending());
+
+        // An accepted flow is never "expired pending" — its lifetime is the
+        // relay's business, not the SYN-tracking heuristic's.
+        aged.mark_accepted();
+        assert!(!aged.is_expired_pending());
     }
 }

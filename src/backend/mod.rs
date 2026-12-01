@@ -1,5 +1,7 @@
 pub mod browser_detect;
+pub mod digest;
 pub mod external_links;
+pub mod fs_util;
 pub mod launch_options;
 pub mod paths;
 pub mod pending_connect_store;

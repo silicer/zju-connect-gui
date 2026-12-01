@@ -35,13 +35,13 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::core::PCSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_INSUFFICIENT_BUFFER, HANDLE, HMODULE, NO_ERROR,
+    CloseHandle, FreeLibrary, GetLastError, ERROR_INSUFFICIENT_BUFFER, HANDLE, HMODULE, NO_ERROR,
 };
 use windows::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
@@ -51,11 +51,11 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::Networking::WinSock::AF_INET;
 use windows::Win32::System::LibraryLoader::{
-    GetProcAddress, LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH,
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcessId, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 use super::packet::{self, PacketInfo};
@@ -120,8 +120,11 @@ const UDP_CACHE_TTL: Duration = Duration::from_millis(500);
 
 /// How long a pid -> executable name mapping may be reused.
 ///
-/// Longer than the owner caches because the value cannot change while the process
-/// lives; the risk is pid reuse after exit, and this is the only bound on it.
+/// Longer than the owner caches because the value cannot change while the same
+/// process lives; the risk is pid *reuse* after exit, when a new process inherits
+/// the number and inherits the old name with it. `GetProcessTimes`' creation time
+/// is what actually distinguishes the two, so this TTL only bounds how long a
+/// stale entry may sit in the map before [`ProcessResolver::sweep`] drops it.
 const PID_NAME_TTL: Duration = Duration::from_secs(30);
 /// A flow entry that never got a rule decision is remembered for this long so a
 /// retransmitted SYN does not repeat the lookup.
@@ -250,15 +253,19 @@ unsafe impl Sync for Api {}
 ///
 /// The DLL is loaded by absolute path from one of the places the package can put
 /// it, in the same order `windivert::ensure_windivert_driver` looks for the
-/// driver. Passing `LOAD_WITH_ALTERED_SEARCH_PATH` for a bare relative file name
-/// is explicitly undefined behaviour in the Win32 documentation, so it is only
-/// used with a full path; the last attempt is a plain load that lets the normal
-/// search order (including `PATH`) find it.
+/// driver, with `LOAD_LIBRARY_SEARCH_SYSTEM32` so its own imports are resolved
+/// strictly from `System32`. If none of the bundled paths can be loaded, the
+/// final attempt loads `WinDivert.dll` from `System32` only.
 fn load_api(app_dir: &Path) -> Result<&'static Api, String> {
-    static API: OnceLock<Result<Api, String>> = OnceLock::new();
-    API.get_or_init(|| load_api_inner(app_dir))
-        .as_ref()
-        .map_err(|e| e.clone())
+    static API: Mutex<Option<&'static Api>> = Mutex::new(None);
+    let mut guard = API.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(api) = *guard {
+        return Ok(api);
+    }
+    let loaded = load_api_inner(app_dir)?;
+    let leaked: &'static Api = Box::leak(Box::new(loaded));
+    *guard = Some(leaked);
+    Ok(leaked)
 }
 
 fn load_api_inner(app_dir: &Path) -> Result<Api, String> {
@@ -278,47 +285,163 @@ fn load_api_inner(app_dir: &Path) -> Result<Api, String> {
         )
     }
 
-    // SAFETY: symbols are looked up by the exact names in the WinDivert header.
-    unsafe {
-        Ok(Api {
-            open: symbol(module, "WinDivertOpen")?,
-            recv: symbol(module, "WinDivertRecv")?,
-            send: symbol(module, "WinDivertSend")?,
-            set_param: symbol(module, "WinDivertSetParam")?,
-            shutdown: symbol(module, "WinDivertShutdown")?,
-            close: symbol(module, "WinDivertClose")?,
-        })
+    let result = (|| -> Result<Api, String> {
+        // SAFETY: symbols are looked up by the exact names in the WinDivert header.
+        unsafe {
+            Ok(Api {
+                open: symbol(module, "WinDivertOpen")?,
+                recv: symbol(module, "WinDivertRecv")?,
+                send: symbol(module, "WinDivertSend")?,
+                set_param: symbol(module, "WinDivertSetParam")?,
+                shutdown: symbol(module, "WinDivertShutdown")?,
+                close: symbol(module, "WinDivertClose")?,
+            })
+        }
+    })();
+    if result.is_err() {
+        // SAFETY: `module` was returned by `LoadLibraryExW` above and is not
+        // stored anywhere on the error path.
+        unsafe {
+            let _ = FreeLibrary(module);
+        }
     }
+    result
+}
+
+/// Query the canonical NUL-terminated UTF-16 path of an open file handle.
+fn final_path_wide(file: &std::fs::File) -> Option<Vec<u16>> {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            hfile: *mut std::ffi::c_void,
+            lpszfilepath: *mut u16,
+            cchfilepath: u32,
+            dwflags: u32,
+        ) -> u32;
+    }
+    const FILE_NAME_NORMALIZED: u32 = 0x0;
+    let handle = file.as_raw_handle();
+    let mut buf = vec![0u16; 512];
+    let needed = unsafe {
+        GetFinalPathNameByHandleW(
+            handle,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            FILE_NAME_NORMALIZED,
+        )
+    };
+    if needed == 0 {
+        return None;
+    }
+    if needed as usize >= buf.len() {
+        buf.resize(needed as usize + 1, 0);
+        let written = unsafe {
+            GetFinalPathNameByHandleW(
+                handle,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                FILE_NAME_NORMALIZED,
+            )
+        };
+        if written == 0 || written as usize >= buf.len() {
+            return None;
+        }
+        buf[written as usize] = 0;
+        buf.truncate(written as usize + 1);
+    } else {
+        buf[needed as usize] = 0;
+        buf.truncate(needed as usize + 1);
+    }
+    Some(buf)
 }
 
 fn load_module(app_dir: &Path) -> Result<HMODULE, String> {
-    use crate::backend::proxy::windivert::DLL_FILE_NAME;
-    use std::os::windows::ffi::OsStrExt;
+    use crate::backend::proxy::windivert::{is_reparse_point_in_chain, DLL_FILE_NAME};
 
+    let abs_app_dir = if app_dir.is_absolute() {
+        app_dir.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(app_dir),
+            Err(_) => app_dir.to_path_buf(),
+        }
+    };
     let candidates = [
-        app_dir.join(DLL_FILE_NAME),
-        app_dir.join("windivert").join(DLL_FILE_NAME),
-        app_dir.join("proxybridge").join(DLL_FILE_NAME),
+        abs_app_dir.join(DLL_FILE_NAME),
+        abs_app_dir.join("windivert").join(DLL_FILE_NAME),
+        abs_app_dir.join("proxybridge").join(DLL_FILE_NAME),
     ];
     for candidate in &candidates {
-        if !candidate.is_file() {
+        if !candidate.is_absolute() || !candidate.is_file() {
             continue;
         }
-        let mut wide: Vec<u16> = candidate.as_os_str().encode_wide().collect();
-        wide.push(0);
-        // A full path plus ALTERED_SEARCH_PATH: the DLL's own dependencies
-        // (nothing but kernel32 in practice) resolve next to it.
+        // Reject symlinks/reparse points anywhere in the chain from app_dir
+        // through candidate, and resolve WinDivert.dll's imports strictly from
+        // System32 so a stray DLL in app_dir cannot hijack its dependencies
+        // under an elevated token.
+        if is_reparse_point_in_chain(&abs_app_dir, candidate) {
+            log::warn!(
+                "skipping {} because it or a parent directory is a reparse point or unreadable",
+                candidate.display()
+            );
+            continue;
+        }
+        // Refuse anything but the pinned upstream build. This process runs
+        // elevated and the candidate sits in a directory the user can write to, so
+        // loading an unverified DLL here would execute attacker code as
+        // administrator. `install_user_dll` already checked the bundled copy, but
+        // the file next to the exe is what the loader actually opens — verify that
+        // too, at load time.
+        // Open with `FILE_SHARE_READ` only (no write or delete sharing) and
+        // keep `_locked_file` open across both SHA-256 verification and
+        // `LoadLibraryExW` so no local user can swap or modify the DLL in the
+        // window between verification and load.
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        let mut locked_file = match std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(candidate)
+        {
+            Ok(f) => f,
+            Err(err) => {
+                log::warn!(
+                    "cannot lock {} for verification: {err}",
+                    candidate.display()
+                );
+                continue;
+            }
+        };
+        if let Err(err) =
+            crate::backend::proxy::windivert::verify_open_file_for_load(&mut locked_file, candidate)
+        {
+            log::error!("refusing to load {}: {err}", candidate.display());
+            continue;
+        }
+        // Resolve the canonical final path from the already-locked file handle
+        // and pass *that* path to `LoadLibraryExW`. While `locked_file` is open
+        // without `FILE_SHARE_DELETE`, NTFS prevents deleting or renaming the
+        // file or any real parent directory on its final path, closing the
+        // junction-swap TOCTOU window between verification and load.
+        let Some(wide) = final_path_wide(&locked_file) else {
+            log::warn!(
+                "cannot resolve canonical handle path for {}; skipping",
+                candidate.display()
+            );
+            continue;
+        };
         match unsafe {
             LoadLibraryExW(
                 windows::core::PCWSTR(wide.as_ptr()),
                 None,
-                LOAD_WITH_ALTERED_SEARCH_PATH,
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
             )
         } {
             Ok(module) => return Ok(module),
             Err(err) => {
                 log::warn!(
-                    "cannot load {}: {err}; trying the normal search order",
+                    "cannot load {}: {err}; trying next location",
                     candidate.display()
                 );
             }
@@ -411,7 +534,10 @@ impl Divert {
         ok
     }
 
-    fn send(&self, buffer: &[u8], length: u32, addr: &Address) -> bool {
+    fn send(&self, buffer: &[u8], addr: &Address) -> bool {
+        let Ok(length) = u32::try_from(buffer.len()) else {
+            return false;
+        };
         let mut sent = 0u32;
         (unsafe { (self.api.send)(self.raw(), buffer.as_ptr().cast(), length, &mut sent, addr) })
             != 0
@@ -464,18 +590,25 @@ struct PidCacheEntry {
 /// this rewrite exists to remove.
 type OwnerKey = (IpAddr, u16, IpAddr, u16);
 
+/// One cached pid -> name mapping; see [`ProcessResolver::name`].
+struct NameCacheEntry {
+    name: String,
+    at: Instant,
+    /// `GetProcessTimes` creation time of the process the name was read from.
+    created: Option<u64>,
+}
+
 struct ProcessResolver {
     cache: Mutex<HashMap<OwnerKey, PidCacheEntry>>,
     /// UDP owner lookup, keyed by the local endpoint only (see [`Self::resolve_udp`]).
     udp_cache: Mutex<HashMap<(IpAddr, u16), PidCacheEntry>>,
-    /// pid -> executable name.
+    /// pid -> (executable name, when it was cached, process creation time).
     ///
     /// `OpenProcess` + `QueryFullProcessImageNameW` per datagram is two more syscalls
-    /// on the capture path, which serves every process on the machine. The cache is
-    /// safe to keep longer than an owner lookup: a pid's image does not change while
-    /// it lives, and [`Self::sweep`] drops entries so a recycled pid cannot inherit
-    /// the old name for long.
-    names: Mutex<HashMap<u32, (String, Instant)>>,
+    /// on the capture path, which serves every process on the machine. The entry
+    /// carries the creation time so a recycled pid cannot inherit the old name; see
+    /// [`Self::name`].
+    names: Mutex<HashMap<u32, NameCacheEntry>>,
     own_pid: u32,
 }
 
@@ -495,18 +628,40 @@ impl ProcessResolver {
     /// Returns `None` when the process has already exited or cannot be opened, which
     /// is not cached: the caller forwards the datagram either way, and a transient
     /// failure must not pin the flow to "unknown" for the rest of the session.
+    ///
+    /// The entry carries the process creation time. A cached name is only trusted
+    /// while the pid still names the *same* process: Windows recycles pids within
+    /// seconds on a busy machine, and without the creation-time check a recycled pid
+    /// would inherit the old process's name — a recycled pid that happens to land on
+    /// `zju-connect.exe` would have its tunnel traffic treated as the VPN client's
+    /// and reflected into our own relay, which deadlocks the tunnel.
     fn name(&self, pid: u32) -> Option<String> {
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+        let now = process_creation_time_from_handle(handle);
         {
             let names = self.names.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((name, at)) = names.get(&pid) {
-                if at.elapsed() < PID_NAME_TTL {
-                    return Some(name.clone());
+            if let Some(entry) = names.get(&pid) {
+                if entry.at.elapsed() < PID_NAME_TTL
+                    && entry.created.is_some()
+                    && entry.created == now
+                {
+                    let _ = unsafe { CloseHandle(handle) };
+                    return Some(entry.name.clone());
                 }
             }
         }
-        let name = process_name(pid)?;
+        let name = process_name_from_handle(handle);
+        let _ = unsafe { CloseHandle(handle) };
+        let name = name?;
         let mut names = self.names.lock().unwrap_or_else(|e| e.into_inner());
-        names.insert(pid, (name.clone(), Instant::now()));
+        names.insert(
+            pid,
+            NameCacheEntry {
+                name: name.clone(),
+                at: Instant::now(),
+                created: now,
+            },
+        );
         Some(name)
     }
 
@@ -599,7 +754,7 @@ impl ProcessResolver {
         udp_cache.retain(|_, entry| entry.at.elapsed() < UDP_CACHE_TTL);
         drop(udp_cache);
         let mut names = self.names.lock().unwrap_or_else(|e| e.into_inner());
-        names.retain(|_, (_, at)| at.elapsed() < PID_NAME_TTL);
+        names.retain(|_, entry| entry.at.elapsed() < PID_NAME_TTL);
     }
 }
 
@@ -681,12 +836,16 @@ fn query_udp_table(local: IpAddr, local_port: u16) -> Option<u32> {
         if result != NO_ERROR.0 {
             return None;
         }
-        // The buffer is `u32`-aligned by construction, so the cast is sound.
-        let table = unsafe { &*(words.as_ptr() as *const MIB_UDPTABLE_OWNER_PID) };
+        // The buffer is `u32`-aligned by construction; keep raw pointer
+        // provenance intact across the flexible array member.
+        let table_ptr = words.as_ptr() as *const MIB_UDPTABLE_OWNER_PID;
         let available = (words.len() * 4 - std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table))
             / std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
-        let entries = (table.dwNumEntries as usize).min(available);
-        let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), entries) };
+        let entries = (unsafe { std::ptr::addr_of!((*table_ptr).dwNumEntries).read() } as usize)
+            .min(available);
+        let rows_ptr =
+            unsafe { std::ptr::addr_of!((*table_ptr).table) }.cast::<MIB_UDPROW_OWNER_PID>();
+        let rows = unsafe { std::slice::from_raw_parts(rows_ptr, entries) };
         // Two passes: an exact local address wins over a wildcard bind. With
         // `SO_REUSEADDR` two processes can hold the same port — one on `0.0.0.0`, one
         // on a specific interface — and the table's row order does not say which one
@@ -781,15 +940,17 @@ fn query_tcp_table(
         if result != NO_ERROR.0 {
             return None;
         }
-        // SAFETY: the kernel wrote a MIB_TCPTABLE_OWNER_PID into the buffer.
-        let table = unsafe { &*(buffer.as_ptr() as *const MIB_TCPTABLE_OWNER_PID) };
-        let entries = table.dwNumEntries as usize;
+        // SAFETY: the kernel wrote a MIB_TCPTABLE_OWNER_PID into the buffer;
+        // read via raw pointers to preserve provenance across the flexible array.
+        let table_ptr = buffer.as_ptr() as *const MIB_TCPTABLE_OWNER_PID;
+        let entries = unsafe { std::ptr::addr_of!((*table_ptr).dwNumEntries).read() } as usize;
         let available = (buffer.len() * 4 - std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table))
             / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+        let rows_ptr =
+            unsafe { std::ptr::addr_of!((*table_ptr).table) }.cast::<MIB_TCPROW_OWNER_PID>();
         // Never trust `dwNumEntries` blindly: a short read would run the slice past
         // the allocation.
-        let rows =
-            unsafe { std::slice::from_raw_parts(table.table.as_ptr(), entries.min(available)) };
+        let rows = unsafe { std::slice::from_raw_parts(rows_ptr, entries.min(available)) };
 
         let want_local_port = local_port.to_be();
         let want_remote_port = remote_port.to_be();
@@ -824,7 +985,11 @@ fn query_tcp_table(
             {
                 return Some(row.dwOwningPid);
             }
-            if row.dwState == MIB_TCP_STATE_SYN_SENT.0 as u32 && syn_sent_match.is_none() {
+            if row.dwState == MIB_TCP_STATE_SYN_SENT.0 as u32
+                && row.dwRemoteAddr == 0
+                && (row.dwRemotePort & 0xFFFF) == 0
+                && syn_sent_match.is_none()
+            {
                 syn_sent_match = Some(row.dwOwningPid);
             }
         }
@@ -836,27 +1001,56 @@ fn query_tcp_table(
     None
 }
 
-/// Executable name for a PID (`mstsc.exe`). The full path is reduced to its
-/// file name because the policy matches names, exactly like the settings UI says.
-fn process_name(pid: u32) -> Option<String> {
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let mut buffer = [0u16; 512];
-    let mut length = buffer.len() as u32;
-    let result = unsafe {
-        QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_FORMAT(0),
-            windows::core::PWSTR(buffer.as_mut_ptr()),
-            &mut length,
-        )
-    };
-    let _ = unsafe { CloseHandle(handle) };
-    if result.is_err() || length == 0 {
+/// Full executable path for a PID (e.g. `C:\Windows\System32\mstsc.exe`), with
+/// any extended-length `\\?\` prefix stripped so both full-path and basename
+/// patterns in [`ProcessPolicy`] match consistently.
+/// The kernel's creation timestamp for `pid`, used to tell a live process from a
+/// later one that inherited the same pid.
+///
+/// Returns `None` when the process cannot be opened (already exited), which
+/// callers treat as "unknown": such a name is cached like any other and simply
+/// re-resolved once the TTL expires.
+fn process_creation_time_from_handle(handle: HANDLE) -> Option<u64> {
+    let mut created = windows::Win32::Foundation::FILETIME::default();
+    let mut exited = windows::Win32::Foundation::FILETIME::default();
+    let mut kernel = windows::Win32::Foundation::FILETIME::default();
+    let mut user = windows::Win32::Foundation::FILETIME::default();
+    unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) }.ok()?;
+    Some(((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64)
+}
+
+fn process_name_from_handle(handle: HANDLE) -> Option<String> {
+    const MAX_LEN: usize = 32_768;
+    let mut buffer = vec![0u16; 512];
+    loop {
+        let mut length = buffer.len() as u32;
+        let result = unsafe {
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_FORMAT(0),
+                windows::core::PWSTR(buffer.as_mut_ptr()),
+                &mut length,
+            )
+        };
+        if result.is_ok() {
+            if length == 0 {
+                return None;
+            }
+            let raw = String::from_utf16_lossy(&buffer[..length as usize]);
+            let path = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+                format!(r"\\{unc}")
+            } else {
+                raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+            };
+            return (!path.is_empty()).then_some(path);
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_INSUFFICIENT_BUFFER && buffer.len() < MAX_LEN {
+            buffer.resize((buffer.len() * 2).min(MAX_LEN), 0);
+            continue;
+        }
         return None;
     }
-    let path = String::from_utf16_lossy(&buffer[..length as usize]);
-    let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
-    (!name.is_empty()).then_some(name)
 }
 
 // ---------------------------------------------------------------------------
@@ -1009,8 +1203,35 @@ impl WindowsInterceptor {
 
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = sync_channel(DEFERRED_QUEUE);
-        let capture = spawn_capture(inner.clone(), stop.clone(), tx);
-        let deferred = spawn_deferred(inner.clone(), stop.clone(), rx);
+        let capture = match spawn_capture(inner.clone(), stop.clone(), tx) {
+            Ok(handle) => handle,
+            Err(err) => {
+                if let Some(udp) = &inner.udp {
+                    udp.stop();
+                }
+                if let Err(rm_err) = crate::backend::proxy::windivert::remove_relay_firewall_rule()
+                {
+                    log::warn!("failed to remove the relay firewall rule: {rm_err}");
+                }
+                return Err(err);
+            }
+        };
+        let deferred = match spawn_deferred(inner.clone(), stop.clone(), rx) {
+            Ok(handle) => handle,
+            Err(err) => {
+                stop.store(true, Ordering::Release);
+                if let Some(udp) = &inner.udp {
+                    udp.stop();
+                }
+                inner.divert.shutdown();
+                let _ = capture.join();
+                if let Err(rm_err) = crate::backend::proxy::windivert::remove_relay_firewall_rule()
+                {
+                    log::warn!("failed to remove the relay firewall rule: {rm_err}");
+                }
+                return Err(err);
+            }
+        };
 
         Ok(Self {
             inner,
@@ -1075,6 +1296,11 @@ impl Interceptor for WindowsInterceptor {
         if self.stop.swap(true, Ordering::AcqRel) {
             return;
         }
+        // Cancel UDP flow tasks first so no background task continues injecting
+        // packets while the WinDivert handle and firewall rule are torn down.
+        if let Some(udp) = &self.inner.udp {
+            udp.stop();
+        }
         self.inner.divert.shutdown();
         let threads = std::mem::take(&mut *self.threads.lock().unwrap_or_else(|e| e.into_inner()));
         for thread in threads {
@@ -1100,11 +1326,7 @@ impl Interceptor for WindowsInterceptor {
                 "per-process proxy: reflected {duplicates} duplicate SYN(s) for flows that were already tracked"
             );
         }
-        // UDP flow tasks run on the GUI runtime, so they have to be cancelled
-        // explicitly: they hold sockets to the SOCKS relay that would otherwise
-        // outlive the session and keep the association open.
         if let Some(udp) = &self.inner.udp {
-            udp.stop();
             let stats = udp.stats();
             let sent = self.inner.udp_sent.load(Ordering::Relaxed);
             let replied = self.inner.udp_replied.load(Ordering::Relaxed);
@@ -1182,6 +1404,9 @@ impl WindowsUdpSink {
 
 impl udp::UdpSink for WindowsUdpSink {
     fn deliver(&self, client: SocketAddr, reply: udp::UdpReply) {
+        if self.divert.closing.load(Ordering::Acquire) {
+            return;
+        }
         let Some(datagram) = packet::build_udp_datagram(
             reply.source.ip(),
             reply.source.port(),
@@ -1230,7 +1455,7 @@ impl udp::UdpSink for WindowsUdpSink {
             return;
         };
         addr.set_interface(interface);
-        if self.divert.send(&datagram, datagram.len() as u32, &addr) {
+        if self.divert.send(&datagram, &addr) {
             self.replied.fetch_add(1, Ordering::Relaxed);
         } else {
             let failed = self.failed.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1265,7 +1490,7 @@ fn spawn_capture(
     inner: Arc<Inner>,
     stop: Arc<AtomicBool>,
     pending: SyncSender<(Vec<u8>, Address)>,
-) -> JoinHandle<()> {
+) -> Result<JoinHandle<()>, StartError> {
     std::thread::Builder::new()
         .name("perproc-windivert".into())
         .spawn(move || {
@@ -1287,7 +1512,11 @@ fn spawn_capture(
                     }
                     let code = unsafe { GetLastError() }.0 as i32;
                     if code == ERROR_NO_DATA {
-                        continue;
+                        inner.observer.log(
+                            "per-process proxy: WinDivert handle closed unexpectedly (ERROR_NO_DATA); stopping capture"
+                                .to_string(),
+                        );
+                        break;
                     }
                     inner.observer.log(format!(
                         "per-process proxy: WinDivert receive failed (error {code}); retrying"
@@ -1301,14 +1530,16 @@ fn spawn_capture(
                 inner.handle(&mut buffer[..length as usize], &mut addr, &pending);
             }
         })
-        .expect("spawn perproc-windivert")
+        .map_err(|err| {
+            StartError::Platform(format!("cannot spawn perproc-windivert thread: {err}"))
+        })
 }
 
 fn spawn_deferred(
     inner: Arc<Inner>,
     stop: Arc<AtomicBool>,
     rx: Receiver<(Vec<u8>, Address)>,
-) -> JoinHandle<()> {
+) -> Result<JoinHandle<()>, StartError> {
     std::thread::Builder::new()
         .name("perproc-windivert-deferred".into())
         .spawn(move || {
@@ -1355,6 +1586,7 @@ fn spawn_deferred(
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
+                    inner.unidentified.fetch_add(1, Ordering::Relaxed);
                     if let Some(info) = packet::parse(&packet) {
                         inner
                             .state
@@ -1371,11 +1603,15 @@ fn spawn_deferred(
                                 Instant::now(),
                             );
                     }
-                    inner.divert.send(&packet, packet.len() as u32, &addr);
+                    inner.divert.send(&packet, &addr);
                 }
             }
         })
-        .expect("spawn perproc-windivert-deferred")
+        .map_err(|err| {
+            StartError::Platform(format!(
+                "cannot spawn perproc-windivert-deferred thread: {err}"
+            ))
+        })
 }
 
 impl Inner {
@@ -1410,7 +1646,7 @@ impl Inner {
     /// not have caught up yet.
     fn handle_udp(&self, packet: &mut [u8], addr: &mut Address, info: &PacketInfo) {
         let Some(udp) = self.udp.as_ref() else {
-            self.divert.send(packet, packet.len() as u32, addr);
+            self.divert.send(packet, addr);
             return;
         };
         // Keep the destinations that must not go through the tunnel, in lockstep
@@ -1423,7 +1659,7 @@ impl Inner {
         //    (`239.255.255.250:1900`) and `255.255.255.255` have no proxy meaning;
         //    swallowing them silently breaks discovery and name resolution.
         if !udp_destination_is_proxyable(info.destination, info.destination_port) {
-            self.divert.send(packet, packet.len() as u32, addr);
+            self.divert.send(packet, addr);
             return;
         }
         // Never capture the relay's own traffic, the VPN client's tunnel, or
@@ -1431,7 +1667,7 @@ impl Inner {
         // non-loopback SOCKS endpoint.
         if let Some(socks) = self.socks {
             if info.destination == socks {
-                self.divert.send(packet, packet.len() as u32, addr);
+                self.divert.send(packet, addr);
                 return;
             }
         }
@@ -1447,20 +1683,20 @@ impl Inner {
                 // Not attributable yet: forward, and let the next datagram of the
                 // flow (DNS retries in well under a second) be captured instead.
                 self.unidentified.fetch_add(1, Ordering::Relaxed);
-                self.divert.send(packet, packet.len() as u32, addr);
+                self.divert.send(packet, addr);
                 return;
             }
         };
         if self.is_excluded_pid(pid) {
-            self.divert.send(packet, packet.len() as u32, addr);
+            self.divert.send(packet, addr);
             return;
         }
         let Some(name) = self.resolver.name(pid) else {
-            self.divert.send(packet, packet.len() as u32, addr);
+            self.divert.send(packet, addr);
             return;
         };
         if !self.policy.matches(&name) || super::is_vpn_client(&name) {
-            self.divert.send(packet, packet.len() as u32, addr);
+            self.divert.send(packet, addr);
             return;
         }
         let key = UdpFlowKey {
@@ -1495,7 +1731,7 @@ impl Inner {
             // Fragments and unknown header chains: forward untouched rather than
             // drop, and count them.
             self.dropped.fetch_add(1, Ordering::Relaxed);
-            self.divert.send(packet, packet.len() as u32, addr);
+            self.divert.send(packet, addr);
             return;
         };
         if info.is_udp() {
@@ -1518,10 +1754,10 @@ impl Inner {
                 packet::update_checksums(packet, &info);
                 addr.set_outbound(false);
                 addr.set_checksums_valid(info.is_v6, info.protocol);
-                self.divert.send(packet, packet.len() as u32, addr);
-            } else {
-                self.divert.send(packet, packet.len() as u32, addr);
+                self.divert.send(packet, addr);
             }
+            // Drop orphan packets from our exclusive `relay_port` (e.g. late
+            // RST/FIN after the NAT entry expired) instead of leaking them out.
             return;
         }
 
@@ -1540,22 +1776,27 @@ impl Inner {
         // a stale row that would mis-route the new connection.
         if let Some(entry) = self.nat.get(&key) {
             if is_new {
-                if entry.is_accepted()
-                    || entry.is_closed()
+                if entry.is_closed()
+                    || entry.is_expired_pending()
                     || entry.target.port != info.destination_port
+                    || !entry.matches_syn_seq(info.tcp_seq)
                 {
-                    // Recycled port: forget the old verdict and the cached owner,
-                    // then decide from scratch.
+                    // Recycled port or expired pending flow: mark closed, forget
+                    // the old verdict and cached owner, then decide from scratch.
+                    if !entry.is_closed() {
+                        entry.mark_closed();
+                    }
                     self.nat.remove_if_same(&entry);
                     self.resolver.forget(
                         info.source,
                         info.source_port,
                         info.destination,
-                        info.destination_port,
+                        entry.target.port,
                     );
                 } else {
-                    // Retransmission of a SYN we already reflected and that the
-                    // relay has not accepted yet: reflect it again.
+                    // Retransmission of a SYN for an active (pending or already
+                    // accepted) flow to the same destination port: keep the live
+                    // NAT entry intact and reflect it again.
                     self.reflect(packet, &info, addr);
                     return;
                 }
@@ -1574,7 +1815,7 @@ impl Inner {
         //    by the filter; this catches a non-loopback SOCKS endpoint.
         if let Some(socks) = self.socks {
             if info.destination == socks {
-                self.divert.send(packet, packet.len() as u32, addr);
+                self.divert.send(packet, addr);
                 return;
             }
         }
@@ -1582,7 +1823,7 @@ impl Inner {
         if !is_new {
             // A connection opened before interception started (or across a
             // restart) cannot be attributed retroactively; let it run.
-            self.divert.send(packet, packet.len() as u32, addr);
+            self.divert.send(packet, addr);
             return;
         }
 
@@ -1621,7 +1862,7 @@ impl Inner {
                 let mut addr = addr;
                 if !self.try_new_connection(&mut packet, &mut addr) {
                     self.dropped.fetch_add(1, Ordering::Relaxed);
-                    self.divert.send(&packet, packet.len() as u32, &addr);
+                    self.divert.send(&packet, &addr);
                 }
             }
         }
@@ -1649,7 +1890,7 @@ impl Inner {
                 .get(&flow)
                 .is_some_and(|at| at.elapsed() < UNKNOWN_TTL)
             {
-                self.divert.send(packet, packet.len() as u32, addr);
+                self.divert.send(packet, addr);
                 return true;
             }
         }
@@ -1664,16 +1905,16 @@ impl Inner {
         if self.is_excluded_pid(pid) {
             // Our own relay's upstream connection, or the VPN client building its
             // tunnel: always direct.
-            self.divert.send(packet, packet.len() as u32, addr);
+            self.divert.send(packet, addr);
             return true;
         }
         let Some(name) = self.resolver.name(pid) else {
             self.unidentified.fetch_add(1, Ordering::Relaxed);
-            self.divert.send(packet, packet.len() as u32, addr);
+            self.divert.send(packet, addr);
             return true;
         };
         if !self.policy.matches(&name) {
-            self.divert.send(packet, packet.len() as u32, addr);
+            self.divert.send(packet, addr);
             return true;
         }
         // Name fallback for the VPN client. The pid exclusion above is exact, but it
@@ -1681,20 +1922,23 @@ impl Inner {
         // dialling the gateway immediately — a `*` pattern would reflect that dial
         // into our relay and deadlock the tunnel before `set_vpn_pid` catches up.
         if super::is_vpn_client(&name) {
-            self.divert.send(packet, packet.len() as u32, addr);
+            self.divert.send(packet, addr);
             return true;
         }
 
-        let entry = Arc::new(NatEntry::new(
-            NatKey {
-                local: info.source,
-                remote: info.destination,
-                client_port: info.source_port,
-            },
-            Target::new(info.destination, info.destination_port),
-            Route::Proxy,
-            Some(name),
-        ));
+        let entry = Arc::new(
+            NatEntry::new(
+                NatKey {
+                    local: info.source,
+                    remote: info.destination,
+                    client_port: info.source_port,
+                },
+                Target::new(info.destination, info.destination_port),
+                Route::Proxy,
+                Some(name),
+            )
+            .with_syn_seq(info.tcp_seq),
+        );
         // Never replace a live entry: this path also runs on the deferred thread,
         // which may be holding a copy of a SYN that the inline path has already
         // reflected *and* that the relay has already accepted. Overwriting the
@@ -1722,7 +1966,7 @@ impl Inner {
         // make the driver decrement the TTL, and drop the packet outright when the
         // application set TTL=1.
         addr.set_checksums_valid(info.is_v6, info.protocol);
-        self.divert.send(packet, packet.len() as u32, addr);
+        self.divert.send(packet, addr);
     }
 }
 

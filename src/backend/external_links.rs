@@ -48,13 +48,34 @@ pub enum OpenEipError {
 pub fn open_eip(options: &LaunchOptions) -> Result<(), OpenEipError> {
     let program = options.eip_browser_program.trim();
     if program.is_empty() {
-        let (default_program, argv) = default_open_argv();
-        // Not user-controlled, so an elevated fallback is acceptable: better than a
-        // dead button on a machine where the shell token cannot be duplicated.
-        return spawn_program(&default_program, &argv, false);
+        let (default_program, argv) = default_open_argv()?;
+        // The OS default URL handler is controlled by per-user configuration
+        // (HKCU UserChoice / mimeapps.list / LaunchServices), so never fall
+        // back to running it elevated.
+        return spawn_program(&default_program, &argv, true);
     }
-    // Reject a path that is not a regular file before anything is executed.
-    if !std::path::Path::new(program).is_file() {
+    // Reject a path that is not a regular file (or a macOS `.app` bundle)
+    // before anything is executed.
+    let program_path = std::path::Path::new(program);
+    #[cfg(target_os = "macos")]
+    {
+        let is_app_bundle = program_path.is_dir()
+            && program_path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+        if is_app_bundle {
+            let mut argv = vec!["-a".to_string(), program.to_string()];
+            if options.eip_browser_args.is_empty() {
+                argv.push(EIP_URL.to_string());
+            } else {
+                argv.push("--args".to_string());
+                argv.extend(options.eip_browser_args.iter().cloned());
+                argv.push(EIP_URL.to_string());
+            }
+            return spawn_program("/usr/bin/open", &argv, true);
+        }
+    }
+    if !program_path.is_file() {
         return Err(OpenEipError::MissingProgram(program.to_string()));
     }
     // Unknown binaries fall back to Chrome-family flags.
@@ -146,6 +167,11 @@ fn spawn_program(program: &str, argv: &[String], strict: bool) -> Result<(), Ope
 /// lifetime of the GUI. A one-shot thread per launch is the cheapest correct
 /// answer — this happens a handful of times per session, not per packet.
 fn spawn_and_reap(mut command: Command) -> Result<(), OpenEipError> {
+    use std::process::Stdio;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     let child = command.spawn().map_err(OpenEipError::Spawn)?;
     std::thread::Builder::new()
         .name("eip-launcher-reaper".to_string())
@@ -193,8 +219,7 @@ pub(crate) fn deescalate(command: &mut Command) -> Result<(), String> {
         );
     };
     if account.uid == 0 {
-        // Explicitly asked to act as root — honour it rather than guessing.
-        return Ok(());
+        return Err("refusing to launch child process as root (uid 0)".to_string());
     }
 
     command.uid(account.uid);
@@ -207,6 +232,19 @@ pub(crate) fn deescalate(command: &mut Command) -> Result<(), String> {
 
     if let Some(home) = account.home {
         command.env("HOME", &home);
+    }
+    for var in [
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+    ] {
+        if std::env::var_os(var)
+            .and_then(|v| v.into_string().ok())
+            .is_some_and(|v| v.starts_with("/root/") || v == "/root")
+        {
+            command.env_remove(var);
+        }
     }
     let runtime_dir = format!("/run/user/{}", account.uid);
     if std::path::Path::new(&runtime_dir).is_dir() {
@@ -226,14 +264,39 @@ pub(crate) fn deescalate(command: &mut Command) -> Result<(), String> {
             }
         }
     }
-    log::debug!("opening the EIP portal as uid {}", account.uid);
+    log::debug!("dropping child privileges to uid {}", account.uid);
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn deescalate(_command: &mut Command) -> Result<(), String> {
-    // This app never runs elevated on macOS (no TUN mode, no per-process proxy), and
-    // `open` already hands the URL to the user's own session.
+pub(crate) fn deescalate(command: &mut Command) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::process::CommandExt;
+
+    if !crate::backend::platform::is_process_elevated() {
+        return Ok(());
+    }
+    let uid = crate::backend::fs_util::invoking_uid_gid()
+        .map(|(u, _)| u)
+        .or_else(|| {
+            // Standard macOS fallback when elevated without SUDO_UID: the
+            // logged-in GUI console user owns `/dev/console`.
+            std::fs::metadata("/dev/console")
+                .ok()
+                .map(|m| m.uid())
+                .filter(|&u| u != 0)
+        })
+        .ok_or_else(|| {
+            "cannot determine the desktop user to de-escalate to on macOS".to_string()
+        })?;
+    let account = crate::backend::fs_util::unix_account_for_uid(uid)
+        .ok_or_else(|| format!("cannot resolve macOS account for uid {uid}"))?;
+    command.uid(account.uid);
+    command.gid(account.gid);
+    if let Some(home) = account.home {
+        command.env("HOME", home);
+    }
+    log::debug!("dropping macOS child privileges to uid {}", account.uid);
     Ok(())
 }
 
@@ -252,45 +315,55 @@ pub(crate) fn deescalate(_command: &mut Command) -> Result<(), String> {
 /// bare name against the CWD first, and this process runs elevated from a user-writable
 /// folder.
 #[cfg(target_os = "windows")]
-fn default_open_argv() -> (String, Vec<String>) {
+fn default_open_argv() -> Result<(String, Vec<String>), OpenEipError> {
     default_open_argv_for(EIP_URL)
 }
 
 #[cfg(target_os = "windows")]
-fn default_open_argv_for(url: &str) -> (String, Vec<String>) {
-    let program = crate::backend::proxy::windivert::system_directory()
-        .map(|dir| dir.join("rundll32.exe"))
-        .map(|path| path.to_string_lossy().into_owned())
-        // The system directory is always available in practice; falling back keeps the
-        // button alive rather than failing the whole open.
-        .unwrap_or_else(|err| {
-            log::warn!("cannot locate the Windows system directory ({err}); using rundll32");
-            "rundll32".to_string()
-        });
-    (
+fn default_open_argv_for(url: &str) -> Result<(String, Vec<String>), OpenEipError> {
+    let dir = crate::backend::proxy::windivert::system_directory().map_err(|err| {
+        OpenEipError::Spawn(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("cannot locate Windows system directory: {err}"),
+        ))
+    })?;
+    let program = dir.join("rundll32.exe").to_string_lossy().into_owned();
+    Ok((
         program,
         vec!["url.dll,FileProtocolHandler".to_string(), url.to_string()],
-    )
+    ))
 }
 
 #[cfg(target_os = "macos")]
-fn default_open_argv() -> (String, Vec<String>) {
+fn default_open_argv() -> Result<(String, Vec<String>), OpenEipError> {
     default_open_argv_for(EIP_URL)
 }
 
 #[cfg(target_os = "macos")]
-fn default_open_argv_for(url: &str) -> (String, Vec<String>) {
-    ("open".to_string(), vec![url.to_string()])
+fn default_open_argv_for(url: &str) -> Result<(String, Vec<String>), OpenEipError> {
+    Ok(("/usr/bin/open".to_string(), vec![url.to_string()]))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn default_open_argv() -> (String, Vec<String>) {
+fn default_open_argv() -> Result<(String, Vec<String>), OpenEipError> {
     default_open_argv_for(EIP_URL)
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn default_open_argv_for(url: &str) -> (String, Vec<String>) {
-    ("xdg-open".to_string(), vec![url.to_string()])
+fn default_open_argv_for(url: &str) -> Result<(String, Vec<String>), OpenEipError> {
+    // Prefer trusted system paths over bare PATH lookup so an elevated fallback
+    // cannot be hijacked via a user-writable directory in PATH.
+    let program = ["/usr/bin/xdg-open", "/bin/xdg-open"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).is_file())
+        .unwrap_or_else(|| {
+            if crate::backend::platform::is_process_elevated() {
+                "/usr/bin/xdg-open"
+            } else {
+                "xdg-open"
+            }
+        });
+    Ok((program.to_string(), vec![url.to_string()]))
 }
 
 /// Hand `url` to the OS default browser.
@@ -302,10 +375,21 @@ fn default_open_argv_for(url: &str) -> (String, Vec<String>) {
 /// root refuses to run on Unix and gets a High-integrity token on Windows.
 /// [`spawn_and_reap`] keeps the short-lived launcher from becoming a zombie.
 pub fn open_url_in_default_browser(url: &str) -> Result<(), OpenEipError> {
-    let (program, argv) = default_open_argv_for(url);
-    // Not user-controlled, so an elevated fallback is acceptable: better than a
-    // dead button on a machine where the shell token cannot be duplicated.
-    spawn_program(&program, &argv, false)
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(OpenEipError::Spawn(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to open a non-HTTP(S) URL",
+        )));
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(OpenEipError::Spawn(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to open a URL containing whitespace or control characters",
+        )));
+    }
+    let (program, argv) = default_open_argv_for(url)?;
+    // Never fall back to launching the user-configurable default browser elevated.
+    spawn_program(&program, &argv, true)
 }
 
 #[cfg(test)]
@@ -476,5 +560,21 @@ mod tests {
         };
         open_eip(&options).unwrap();
         assert_eq!(read_captured(&capture, 2), vec!["-new-window", EIP_URL]);
+    }
+
+    #[test]
+    fn open_url_in_default_browser_rejects_whitespace_and_control_chars() {
+        for bad in [
+            "http://localhost:8080/foo bar",
+            "https://example.com/\nnewline",
+            "https://example.com/\r\nheader",
+            "http://example.com/\tpath",
+            "http://example.com/\x00null",
+        ] {
+            assert!(
+                open_url_in_default_browser(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
     }
 }

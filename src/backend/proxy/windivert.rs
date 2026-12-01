@@ -17,11 +17,14 @@ use std::time::Duration;
 #[cfg(target_os = "windows")]
 use windows::core::{w, PCWSTR};
 #[cfg(target_os = "windows")]
+use windows::Win32::Foundation::ERROR_SERVICE_ALREADY_RUNNING;
+#[cfg(target_os = "windows")]
 use windows::Win32::System::Services::{
-    CloseServiceHandle, CreateServiceW, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
-    StartServiceW, SC_HANDLE, SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS, SERVICE_DEMAND_START,
-    SERVICE_ERROR_NORMAL, SERVICE_KERNEL_DRIVER, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
-    SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STOPPED,
+    CloseServiceHandle, CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW,
+    QueryServiceStatus, StartServiceW, SC_HANDLE, SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS,
+    SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, SERVICE_KERNEL_DRIVER, SERVICE_QUERY_STATUS,
+    SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STOPPED,
+    SERVICE_STOP_PENDING,
 };
 
 /// Name of the WinDivert kernel service (shared with other WinDivert users,
@@ -31,6 +34,26 @@ const WIN_DIVERT_SERVICE: PCWSTR = w!("WinDivert");
 
 #[cfg(target_os = "windows")]
 const DRIVER_FILE_NAME: &str = "WinDivert64.sys";
+
+/// SHA-256 of `WinDivert.dll` from the pinned upstream release
+/// (WinDivert 2.2.2-A, `x64/WinDivert.dll`).
+///
+/// This DLL is loaded *by an elevated process* from a directory the user can
+/// write to, so an unverified copy is a straightforward privilege escalation: a
+/// local user replaces the file, the next start of the app loads it as
+/// administrator. The hash comes from the official archive whose own checksum the
+/// packaging workflow verifies before bundling it (`build-packages.yml`), so a
+/// substituted file fails to load instead of running.
+#[cfg(target_os = "windows")]
+pub(crate) const DLL_SHA256: &str =
+    "c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2";
+
+/// SHA-256 of `WinDivert64.sys` from the same release. Installed into
+/// `System32\drivers` and loaded by the kernel, so a swapped file would be a
+/// bring-your-own-vulnerable-driver attack.
+#[cfg(target_os = "windows")]
+pub(crate) const DRIVER_SHA256: &str =
+    "8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2";
 
 #[cfg(target_os = "windows")]
 pub(crate) const DLL_FILE_NAME: &str = "WinDivert.dll";
@@ -64,6 +87,181 @@ pub fn ensure_windivert_driver(app_dir: &Path) -> Result<(), String> {
     result
 }
 
+/// Returns `true` if `root` or any path component between `root` and `target`
+/// (inclusive) is a Windows reparse point (symlink, junction, mount point) or
+/// cannot be queried. A missing final path (`ErrorKind::NotFound`, e.g. a
+/// destination file that has not been created yet) is not treated as a reparse
+/// point.
+#[cfg(target_os = "windows")]
+pub(crate) fn is_reparse_point_in_chain(root: &Path, target: &Path) -> bool {
+    let Ok(rel) = target.strip_prefix(root) else {
+        return true;
+    };
+    let check = |path: &Path| -> Result<bool, std::io::ErrorKind> {
+        match std::fs::symlink_metadata(path) {
+            // `file_type().is_symlink()` on Windows checks `FILE_ATTRIBUTE_REPARSE_POINT`
+            // together with the reparse tag, catching symlinks and junctions
+            // (`IO_REPARSE_TAG_SYMLINK` / `IO_REPARSE_TAG_MOUNT_POINT`) without
+            // false-positiving on cloud sync placeholders like OneDrive.
+            Ok(meta) => Ok(meta.file_type().is_symlink()),
+            Err(err) => Err(err.kind()),
+        }
+    };
+    let mut cur = root.to_path_buf();
+    match check(&cur) {
+        Ok(true) => return true,
+        Ok(false) => {}
+        Err(_) => return true,
+    }
+    for comp in rel.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return true;
+        }
+        cur.push(comp);
+        match check(&cur) {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(std::io::ErrorKind::NotFound) => return false,
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+/// Upper bound on WinDivert binary size (upstream DLL/SYS are < 200 KiB);
+/// prevents an attacker from placing a multi-GB sparse file in `app_dir` to OOM
+/// the elevated process during SHA-256 verification.
+#[cfg(target_os = "windows")]
+const MAX_WINDIVERT_BINARY_SIZE: u64 = 4 * 1024 * 1024;
+
+#[cfg(target_os = "windows")]
+fn read_bounded(file: &mut std::fs::File, path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("cannot rewind {} for verification: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_WINDIVERT_BINARY_SIZE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read {} for verification: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_WINDIVERT_BINARY_SIZE {
+        return Err(format!(
+            "{} exceeds maximum allowed WinDivert binary size ({MAX_WINDIVERT_BINARY_SIZE} bytes)",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Read `path` and confirm its SHA-256 matches `expected`.
+///
+/// Returns the bytes that were hashed, so a caller that installs the file can
+/// write *those bytes* instead of re-reading the path: re-reading would leave a
+/// window between the check and the copy in which the source could be swapped, and
+/// the source lives in a directory the user can write to.
+#[cfg(target_os = "windows")]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+#[cfg(target_os = "windows")]
+fn open_regular_nofollow_read(path: &Path) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| format!("cannot open {} for verification: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot stat {} for verification: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "refusing to read non-regular file {}",
+            path.display()
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(target_os = "windows")]
+fn final_path_string(file: &std::fs::File) -> Option<String> {
+    use std::os::windows::io::AsRawHandle;
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            hfile: *mut std::ffi::c_void,
+            lpszfilepath: *mut u16,
+            cchfilepath: u32,
+            dwflags: u32,
+        ) -> u32;
+    }
+    const FILE_NAME_NORMALIZED: u32 = 0x0;
+    let handle = file.as_raw_handle();
+    let mut buf = vec![0u16; 512];
+    let needed = unsafe {
+        GetFinalPathNameByHandleW(
+            handle,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            FILE_NAME_NORMALIZED,
+        )
+    };
+    if needed == 0 {
+        return None;
+    }
+    let len = if needed as usize >= buf.len() {
+        buf.resize(needed as usize + 1, 0);
+        let written = unsafe {
+            GetFinalPathNameByHandleW(
+                handle,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                FILE_NAME_NORMALIZED,
+            )
+        };
+        if written == 0 || written as usize >= buf.len() {
+            return None;
+        }
+        written as usize
+    } else {
+        needed as usize
+    };
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+#[cfg(target_os = "windows")]
+fn read_verified(path: &Path, expected: &str) -> Result<Vec<u8>, String> {
+    let mut file = open_regular_nofollow_read(path)?;
+    let bytes = read_bounded(&mut file, path)?;
+    let actual = crate::backend::digest::sha256_hex(&bytes);
+    if actual != expected {
+        return Err(format!(
+            "{} is not the expected WinDivert binary (sha256 {actual}, expected {expected}); \
+             it may have been replaced",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Verify a `WinDivert.dll` that is about to be loaded by this (elevated) process.
+///
+/// Exposed for [`super::perproc::windows`], which loads the DLL from the
+/// application directory: the copy there is writable by the user, so the hash has
+/// to be checked at load time and not only when it was installed.
+#[cfg(target_os = "windows")]
+pub(crate) fn verify_open_file_for_load(
+    file: &mut std::fs::File,
+    path: &Path,
+) -> Result<(), String> {
+    let bytes = read_bounded(file, path)?;
+    let actual = crate::backend::digest::sha256_hex(&bytes);
+    if actual != DLL_SHA256 {
+        return Err(format!(
+            "SHA-256 mismatch for {}: expected {DLL_SHA256}, got {actual}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Directories that may hold the bundled driver, in order of preference.
 ///
 /// `proxybridge/` is the directory older packages used; it is still accepted so
@@ -90,7 +288,13 @@ fn ensure_impl(scm: SC_HANDLE, app_dir: &Path) -> Result<(), String> {
             }
             result
         }
-        Err(_) => install_driver(scm, app_dir),
+        Err(err)
+            if err.code()
+                == windows::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() =>
+        {
+            install_driver(scm, app_dir)
+        }
+        Err(err) => Err(format!("OpenServiceW(WinDivert) failed: {err}")),
     }
 }
 
@@ -117,27 +321,97 @@ fn install_user_dll(app_dir: &Path) {
     else {
         return;
     };
-    if let Ok(existing) = std::fs::read(&dest) {
-        // Byte comparison rather than a size or timestamp check: two WinDivert
-        // releases can share a size, and a false "same file" verdict is exactly the
-        // case that leaves a mismatched DLL/driver pair behind.
-        if std::fs::read(&src)
-            .map(|bundled| bundled == existing)
-            .unwrap_or(false)
-        {
+    if is_reparse_point_in_chain(app_dir, &src) {
+        log::warn!(
+            "refusing to copy {} from reparse-point path {}",
+            DLL_FILE_NAME,
+            src.display()
+        );
+        return;
+    }
+    // Read and verify once, then install exactly those bytes: this file is about
+    // to be loaded by an elevated process, and the directory it lives in is
+    // writable by the user. Re-reading the path to copy it would reopen the race
+    // the hash just closed.
+    let bundled = match read_verified(&src, DLL_SHA256) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            log::error!("refusing to install {DLL_FILE_NAME}: {err}");
             return;
         }
-        log::info!(
-            "replacing {} with the bundled copy ({} -> {} bytes)",
-            DLL_FILE_NAME,
-            existing.len(),
-            std::fs::metadata(&src).map(|meta| meta.len()).unwrap_or(0)
-        );
-    }
-    if let Err(e) = std::fs::copy(&src, &dest) {
+    };
+    if is_reparse_point_in_chain(app_dir, &dest) {
         log::warn!(
-            "failed to copy {} next to exe: {e} (if it is currently loaded, restart the app to \
-             pick up the new version)",
+            "refusing to overwrite {} at reparse-point path {}",
+            DLL_FILE_NAME,
+            dest.display()
+        );
+        return;
+    }
+    if let Ok(mut existing_file) = open_regular_nofollow_read(&dest) {
+        if let Ok(existing) = read_bounded(&mut existing_file, &dest) {
+            // Byte comparison rather than a size or timestamp check: two WinDivert
+            // releases can share a size, and a false "same file" verdict is exactly the
+            // case that leaves a mismatched DLL/driver pair behind.
+            if existing == bundled {
+                return;
+            }
+            log::info!(
+                "replacing {} with the bundled copy ({} -> {} bytes)",
+                DLL_FILE_NAME,
+                existing.len(),
+                bundled.len()
+            );
+        }
+    }
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    let Ok(canon_app_dir) = std::fs::canonicalize(app_dir) else {
+        log::warn!("failed to canonicalize app_dir before writing {DLL_FILE_NAME}");
+        return;
+    };
+    let mut dest_file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&dest)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            log::warn!(
+                "failed to open {} for writing: {e} (if it is currently loaded, restart the app to                  pick up the new version)",
+                DLL_FILE_NAME
+            );
+            return;
+        }
+    };
+    let is_regular = dest_file
+        .metadata()
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false);
+    let inside_app_dir = final_path_string(&dest_file)
+        .map(|final_p| {
+            let final_path = std::path::PathBuf::from(final_p);
+            final_path.parent().is_some_and(|p| {
+                p.to_string_lossy()
+                    .eq_ignore_ascii_case(&canon_app_dir.to_string_lossy())
+            })
+        })
+        .unwrap_or(false);
+    if !is_regular || !inside_app_dir {
+        log::warn!(
+            "refusing to overwrite {}: opened handle resolved outside {}",
+            dest.display(),
+            canon_app_dir.display()
+        );
+        return;
+    }
+    if let Err(e) = dest_file
+        .set_len(0)
+        .and_then(|()| dest_file.write_all(&bundled))
+    {
+        log::warn!(
+            "failed to copy {} next to exe: {e} (if it is currently loaded, restart the app to              pick up the new version)",
             DLL_FILE_NAME
         );
     }
@@ -164,9 +438,18 @@ fn install_driver(scm: SC_HANDLE, app_dir: &Path) -> Result<(), String> {
     // another drive, and a hardcoded path would copy the file to a directory the
     // service manager never looks at, then fail to start the service with a bare
     // "file not found".
+    if is_reparse_point_in_chain(app_dir, &sys_src) {
+        return Err(format!(
+            "refusing to install symlinked or reparse-point driver file {}",
+            sys_src.display()
+        ));
+    }
+    // The kernel loads this file with full privileges: verify it, then install the
+    // very bytes that were hashed so the source cannot be swapped in between.
+    let driver_bytes = read_verified(&sys_src, DRIVER_SHA256)?;
     let drivers = system_directory()?.join("drivers");
     let sys_dest = drivers.join(DRIVER_FILE_NAME);
-    std::fs::copy(&sys_src, &sys_dest).map_err(|e| {
+    std::fs::write(&sys_dest, &driver_bytes).map_err(|e| {
         format!(
             "failed to install the driver file into {}: {e}",
             sys_dest.display()
@@ -202,6 +485,9 @@ fn install_driver(scm: SC_HANDLE, app_dir: &Path) -> Result<(), String> {
     .map_err(|e| format!("failed to register WinDivert service: {e}"))?;
 
     let result = start_service_and_wait(service);
+    if result.is_err() {
+        let _ = unsafe { DeleteService(service) };
+    }
     let _ = unsafe { CloseServiceHandle(service) };
     result?;
     log::info!("WinDivert kernel driver installed and started");
@@ -216,9 +502,34 @@ fn start_service_and_wait(service: SC_HANDLE) -> Result<(), String> {
     if status.dwCurrentState == SERVICE_RUNNING {
         return Ok(());
     }
+    // If the service is still winding down from a previous stop, wait briefly
+    // for it to reach STOPPED before invoking StartServiceW.
+    if status.dwCurrentState == SERVICE_STOP_PENDING {
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(100));
+            unsafe { QueryServiceStatus(service, &mut status) }
+                .map_err(|e| format!("QueryServiceStatus failed: {e}"))?;
+            if status.dwCurrentState != SERVICE_STOP_PENDING {
+                break;
+            }
+        }
+        if status.dwCurrentState == SERVICE_STOP_PENDING {
+            return Err(
+                "WinDivert service remained in STOP_PENDING for 3s; cannot start".to_string(),
+            );
+        }
+    }
+    if status.dwCurrentState == SERVICE_RUNNING {
+        return Ok(());
+    }
     if status.dwCurrentState != SERVICE_START_PENDING {
-        unsafe { StartServiceW(service, None) }
-            .map_err(|e| format!("failed to start WinDivert service: {e}"))?;
+        match unsafe { StartServiceW(service, None) } {
+            Ok(()) => {}
+            Err(e) if e.code() == ERROR_SERVICE_ALREADY_RUNNING.to_hresult() => {
+                return Ok(());
+            }
+            Err(e) => return Err(format!("failed to start WinDivert service: {e}")),
+        }
     }
     // Wait for the driver to reach RUNNING (kernel driver start is fast).
     for _ in 0..50 {
@@ -252,6 +563,15 @@ fn start_service_and_wait(service: SC_HANDLE) -> Result<(), String> {
 pub fn ensure_relay_firewall_rule(relay_port: u16) -> Result<(), String> {
     let exe =
         std::env::current_exe().map_err(|e| format!("cannot resolve the executable path: {e}"))?;
+    let exe_str = exe.to_string_lossy();
+    let exe_clean = if let Some(unc) = exe_str.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        exe_str
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&exe_str)
+            .to_string()
+    };
     // A fixed name, not one derived from the port: the relay port is picked by the
     // kernel on every session, so a per-port name would leave one permanent
     // inbound rule behind for every VPN connection the user ever made.
@@ -269,7 +589,7 @@ pub fn ensure_relay_firewall_rule(relay_port: u16) -> Result<(), String> {
             "action=allow",
             "protocol=TCP",
             &format!("localport={relay_port}"),
-            &format!("program={}", exe.display()),
+            &format!("program={exe_clean}"),
             "profile=any",
             "enable=yes",
         ],

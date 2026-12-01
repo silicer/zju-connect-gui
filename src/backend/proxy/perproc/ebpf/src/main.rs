@@ -115,7 +115,7 @@ const MAX_SELF_TGIDS: u32 = 8;
 
 /// Socket cookie -> original destination, written by the connect hook.
 #[map]
-static COOKIE_DST: HashMap<u64, OrigDst> = HashMap::with_max_entries(4096, 0);
+static COOKIE_DST: HashMap<u64, OrigDst> = HashMap::with_max_entries(16384, 0);
 
 /// (address family, source port) -> original destination, written before the SYN
 /// goes out. Userspace removes the entry when the relay accepts the connection.
@@ -124,7 +124,7 @@ static COOKIE_DST: HashMap<u64, OrigDst> = HashMap::with_max_entries(4096, 0);
 /// the same ephemeral port number at the same time, and keying on the port alone
 /// would let one connection inherit the other's destination.
 #[map]
-static PORT_DST: HashMap<u64, OrigDst> = HashMap::with_max_entries(4096, 0);
+static PORT_DST: HashMap<u64, OrigDst> = HashMap::with_max_entries(16384, 0);
 
 /// Thread groups that may be redirected. Anything not listed is left alone.
 ///
@@ -140,19 +140,6 @@ static PROXY_TGIDS: HashMap<u32, u8> = HashMap::with_max_entries(8192, 0);
 /// Single-slot array holding the relay port.
 #[map]
 static RELAY_PORT: Array<u32> = Array::with_max_entries(1, 0);
-
-/// Byte offset of `child_pid` in the `sched_process_fork` tracepoint record.
-///
-/// Filled in by userspace from the kernel's own
-/// `/sys/kernel/tracing/events/sched/sched_process_fork/format` at start-up,
-/// because the offset depends on how the kernel lays out the `__string` comm
-/// fields (which changed when `__string` moved from a fixed `char[]` to a dynamic
-/// array). A hardcoded offset silently reads the wrong bytes on the other layout.
-/// `#[map]` is load-bearing: without it the static lands in `.bss` instead of the
-/// `maps` section, `map_mut("FORK_CHILD_OFFSET")` returns `None` in userspace, and
-/// every scheduler tracepoint fails to attach.
-#[map]
-static FORK_CHILD_OFFSET: Array<u32> = Array::with_max_entries(1, 0);
 
 /// Thread groups that must never be redirected, whatever the allowlist says.
 ///
@@ -194,7 +181,7 @@ static PORT_POOL_COUNT: Array<u32> = Array::with_max_entries(1, 0);
 /// socket sends datagrams. A UDP flow's freshness is therefore bounded by a
 /// timestamp plus the socket's own exclusive port ownership, not by consumption.
 #[map]
-static UDP_PORT_DST: HashMap<u64, OrigDst> = HashMap::with_max_entries(4096, 0);
+static UDP_PORT_DST: HashMap<u64, OrigDst> = HashMap::with_max_entries(16384, 0);
 
 /// tgid of every thread group that just called `execve()`, as a ring buffer.
 ///
@@ -391,6 +378,39 @@ fn socket_source_port(sock_addr: *mut bpf_sock_addr) -> Option<u16> {
     u16::try_from(port).ok()
 }
 
+/// True when an IPv4 socket is bound to a specific interface (`SO_BINDTODEVICE`)
+/// or a non-loopback local IPv4 address. Redirecting such a socket to
+/// `127.0.0.1` fails under strict `rp_filter` / `SO_BINDTODEVICE` or is dropped
+/// by the userspace UDP relay's loopback check.
+#[inline(always)]
+fn has_non_loopback_bound_source_v4(sock_addr: *mut bpf_sock_addr) -> bool {
+    let sk = unsafe { (*sock_addr).__bindgen_anon_1.sk };
+    if sk.is_null() {
+        return false;
+    }
+    if unsafe { (*sk).bound_dev_if } != 0 {
+        return true;
+    }
+    let saddr = u32::from_be(unsafe { (*sk).src_ip4 });
+    saddr != 0 && (saddr >> 24) != 127
+}
+
+/// IPv6 counterpart of [`has_non_loopback_bound_source_v4`].
+#[inline(always)]
+fn has_non_loopback_bound_source_v6(sock_addr: *mut bpf_sock_addr) -> bool {
+    let sk = unsafe { (*sock_addr).__bindgen_anon_1.sk };
+    if sk.is_null() {
+        return false;
+    }
+    if unsafe { (*sk).bound_dev_if } != 0 {
+        return true;
+    }
+    let s = unsafe { (*sk).src_ip6 };
+    let is_zero = s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0;
+    let is_loopback = s[0] == 0 && s[1] == 0 && s[2] == 0 && u32::from_be(s[3]) == 1;
+    !is_zero && !is_loopback
+}
+
 #[inline(always)]
 fn socket_cookie(sock_addr: *mut bpf_sock_addr) -> u64 {
     unsafe { helpers::bpf_get_socket_cookie(sock_addr.cast()) }
@@ -577,7 +597,8 @@ fn should_redirect(destination: u32) -> bool {
     // with `should_leave_v6_alone`, which already refuses all of `::ffff:0.0.0.0/8`:
     // both hooks must treat the same four v4 blocks the same way or a socket that
     // changed family would get different treatment.
-    if destination >> 24 == 127 || destination >> 24 == 0 {
+    // Loopback (127/8), unspecified (0/8), and RFC 3927 link-local (169.254/16).
+    if destination >> 24 == 127 || destination >> 24 == 0 || destination >> 16 == 0xa9fe {
         return false;
     }
     destination & 0xf000_0000 != 0xe000_0000 && destination & 0xf000_0000 != 0xf000_0000
@@ -612,8 +633,8 @@ fn should_leave_v6_alone(canonical: [u32; 4]) -> bool {
     if v4_mapped {
         let v4 = canonical[3];
         let first_octet = v4 >> 24;
-        // 0/8 placeholder, 127/8 loopback, 224/4 multicast, 240/4 reserved.
-        if first_octet == 0 || first_octet == 127 {
+        // 0/8 placeholder, 127/8 loopback, 169.254/16 link-local, 224/4 multicast, 240/4 reserved.
+        if first_octet == 0 || first_octet == 127 || (v4 >> 16) == 0xa9fe {
             return true;
         }
         if v4 & 0xf000_0000 == 0xe000_0000 || v4 & 0xf000_0000 == 0xf000_0000 {
@@ -658,14 +679,14 @@ pub fn connect4(ctx: SockAddrContext) -> i32 {
     let Some(fields) = read_v4_fields(ptr) else {
         return 1;
     };
-    let Some(port) = relay_port() else {
-        return 1;
-    };
     let destination = u32::from_be(fields.user_ip4);
     // A zero port is not a real connect() target — the kernel keeps such a socket
     // unconnected — and recording it would hand the relay a destination it cannot
     // dial.
-    if read_port(fields.user_port) == 0 || !should_redirect(destination) {
+    if read_port(fields.user_port) == 0
+        || !should_redirect(destination)
+        || has_non_loopback_bound_source_v4(ptr)
+    {
         return 1;
     }
     if is_udp(&fields) {
@@ -678,6 +699,9 @@ pub fn connect4(ctx: SockAddrContext) -> i32 {
     if !is_tcp(&fields) {
         return 1;
     }
+    let Some(port) = relay_port() else {
+        return 1;
+    };
 
     // Record the original destination *before* rewriting. Without a cookie the
     // relay cannot know where the connection was meant to go, so a rewrite would
@@ -721,6 +745,7 @@ pub fn connect6(ctx: SockAddrContext) -> i32 {
         || !is_tcp(&fields)
         || is_excluded(tgid)
         || !is_selected(tgid)
+        || has_non_loopback_bound_source_v6(ptr)
     {
         return 1;
     }
@@ -823,7 +848,10 @@ pub fn sendmsg4(ctx: SockAddrContext) -> i32 {
     let destination_port = read_port(fields.user_port);
     // An unspecified destination port is `sendto()` with `sin_port = 0`, which the
     // kernel rejects anyway; recording it would only poison the flow table.
-    if destination_port == 0 || !should_redirect(destination) {
+    if destination_port == 0
+        || !should_redirect(destination)
+        || has_non_loopback_bound_source_v4(ptr)
+    {
         return 1;
     }
     let Some(relay) = udp_relay_port() else {
@@ -878,16 +906,19 @@ pub fn recvmsg4(ctx: SockAddrContext) -> i32 {
     let Some(source_port) = socket_source_port(ptr) else {
         return 1;
     };
-    let Some(dst) =
-        (unsafe { UDP_PORT_DST.get(&port_key(AF_INET, u32::from(source_port))) }).copied()
-    else {
+    let key = port_key(AF_INET, u32::from(source_port));
+    let Some(entry_ptr) = UDP_PORT_DST.get_ptr_mut(&key) else {
         return 1;
     };
+    let dst = unsafe { *entry_ptr };
     // Only touch a source address that is actually ours: the hook is also reached
     // for sockets we never redirected (any UDP socket in the cgroup, connected or
     // not), and rewriting those would corrupt unrelated traffic. The port check
     // matters just as much — a loopback listener on the same port as our relay is
     // indistinguishable by address alone.
+    if dst.tgid != current_tgid() {
+        return 1;
+    }
     let received = u32::from_be(fields.user_ip4);
     if received != LOOPBACK_V4_CANONICAL || read_port(fields.user_port) != dst_relay_port() {
         return 1;
@@ -902,9 +933,11 @@ pub fn recvmsg4(ctx: SockAddrContext) -> i32 {
     // seconds is far below the userspace TTL, so the record never ages out.
     let now = now_ns();
     if now.saturating_sub(dst.ts_ns) >= REFRESH_INTERVAL_NS {
-        let mut refreshed = dst;
-        refreshed.ts_ns = now;
-        let _ = UDP_PORT_DST.insert(&port_key(AF_INET, u32::from(source_port)), &refreshed, 0);
+        // Update `ts_ns` in place so a concurrent `sendmsg4`/`connect4` target
+        // update or userspace sweep deletion cannot be overwritten or resurrected.
+        unsafe {
+            (*entry_ptr).ts_ns = now;
+        }
     }
     unsafe {
         (*ptr).user_ip4 = u32::from_be(dst.ip4);
@@ -941,7 +974,8 @@ pub fn getpeername4(ctx: SockAddrContext) -> i32 {
     else {
         return 1;
     };
-    if u32::from_be(fields.user_ip4) != LOOPBACK_V4_CANONICAL
+    if dst.tgid != current_tgid()
+        || u32::from_be(fields.user_ip4) != LOOPBACK_V4_CANONICAL
         || read_port(fields.user_port) != dst_relay_port()
     {
         return 1;
@@ -1030,33 +1064,46 @@ pub fn note_exit(_ctx: TracePointContext) -> u32 {
 /// map makes later selections silently fail. Userspace has the means to tell them
 /// apart, so the decision belongs there.
 ///
-/// The record offset is not hardcoded: see [`FORK_CHILD_OFFSET`].
-#[tracepoint(name = "sched_process_fork", category = "sched")]
-pub fn note_fork(ctx: TracePointContext) -> u32 {
-    let Some(offset) = FORK_CHILD_OFFSET.get(0).copied() else {
-        return 0;
-    };
-    // An `Array` reads back its zero initialiser, so a map userspace never filled
-    // would otherwise be read as "the field is at offset 0" and the program would
-    // report a garbage pid. Userspace only attaches this program after it has
-    // written the offset, so zero here means the map write failed.
-    if offset == 0 {
-        return 0;
-    }
-    let id = unsafe { helpers::bpf_get_current_pid_tgid() };
-    let parent = (id >> 32) as u32;
+/// Shared body for [`note_fork_off20`] and [`note_fork_off44`].
+///
+/// The two offsets cannot live in a single program: the kernel's tracepoint
+/// attach check validates `max_ctx_offset` statically across every branch in the
+/// program, so a single program containing a `read_at(44)` branch is rejected
+/// with `-EACCES` on kernels whose `sched_process_fork` record is shorter
+/// (dynamic `__data_loc` comm fields, where `child_pid` is at offset 20).
+/// Userspace reads the kernel's tracepoint format and attaches only the matching
+/// variant.
+#[inline(always)]
+fn note_fork_record(child_pid: i32) -> u32 {
+    let parent = current_tgid();
     if parent == 0 || is_excluded(parent) || !is_selected(parent) {
         return 0;
     }
-    let child = match unsafe { ctx.read_at::<i32>(offset as usize) } {
-        Ok(pid) => pid,
-        Err(_) => return 0,
-    };
-    if child <= 0 || child as u32 == parent {
+    if child_pid <= 0 || child_pid as u32 == parent {
         return 0;
     }
-    let _ = NEW_EVENTS.output::<u32>(&(child as u32), 0);
+    let _ = NEW_EVENTS.output::<u32>(&(child_pid as u32), 0);
     0
+}
+
+/// `sched_process_fork` variant for kernels with dynamic `__data_loc` comm
+/// fields (`child_pid` at offset 20).
+#[tracepoint]
+pub fn note_fork_off20(ctx: TracePointContext) -> u32 {
+    let Ok(child_pid) = (unsafe { ctx.read_at::<i32>(20) }) else {
+        return 0;
+    };
+    note_fork_record(child_pid)
+}
+
+/// `sched_process_fork` variant for kernels with fixed `char[16]` comm fields
+/// (`child_pid` at offset 44).
+#[tracepoint]
+pub fn note_fork_off44(ctx: TracePointContext) -> u32 {
+    let Ok(child_pid) = (unsafe { ctx.read_at::<i32>(44) }) else {
+        return 0;
+    };
+    note_fork_record(child_pid)
 }
 
 #[panic_handler]

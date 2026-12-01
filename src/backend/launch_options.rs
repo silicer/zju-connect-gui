@@ -1,4 +1,6 @@
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::path::{Component, Path};
 use thiserror::Error;
 
 pub const DEFAULT_PROTOCOL: &str = "atrust";
@@ -32,7 +34,7 @@ pub fn default_process_proxy_processes() -> Vec<String> {
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LaunchOptions {
     pub protocol: String,
@@ -69,6 +71,37 @@ pub struct LaunchOptions {
     pub process_proxy_legacy_path: Option<String>,
 }
 
+impl fmt::Debug for LaunchOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let password_display = if self.password.is_empty() {
+            ""
+        } else {
+            "[REDACTED]"
+        };
+        f.debug_struct("LaunchOptions")
+            .field("protocol", &self.protocol)
+            .field("server", &self.server)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &password_display)
+            .field("socks_bind", &self.socks_bind)
+            .field("http_bind", &self.http_bind)
+            .field("secondary_dns_server", &self.secondary_dns_server)
+            .field("auth_type", &self.auth_type)
+            .field("login_domain", &self.login_domain)
+            .field("client_data_file", &self.client_data_file)
+            .field("eip_auto_open", &self.eip_auto_open)
+            .field("eip_browser_program", &self.eip_browser_program)
+            .field("eip_browser_args", &self.eip_browser_args)
+            .field("tun_mode", &self.tun_mode)
+            .field("debug_dump", &self.debug_dump)
+            .field("process_proxy_enabled", &self.process_proxy_enabled)
+            .field("process_proxy_processes", &self.process_proxy_processes)
+            .field("process_proxy_legacy_path", &self.process_proxy_legacy_path)
+            .finish()
+    }
+}
+
 #[derive(Debug, Error, PartialEq, Eq, Clone)]
 pub enum ValidationError {
     #[error("unsupported protocol: {0}")]
@@ -93,6 +126,14 @@ pub enum ValidationError {
     EmptyLoginDomain,
     #[error("client-data-file cannot be empty")]
     EmptyClientDataFile,
+    #[error("{0} contains invalid control characters")]
+    InvalidControlChars(&'static str),
+    #[error("invalid socks-bind address: {0}")]
+    InvalidSocksBind(String),
+    #[error("invalid http-bind address: {0}")]
+    InvalidHttpBind(String),
+    #[error("client-data-file must not contain parent directory traversal")]
+    InvalidClientDataFile,
 }
 
 pub fn normalize_launch_options(mut options: LaunchOptions) -> LaunchOptions {
@@ -153,6 +194,51 @@ fn normalize_string_list(values: Vec<String>) -> Vec<String> {
     out
 }
 
+fn has_control_chars(value: &str) -> bool {
+    value.chars().any(|c| c.is_ascii_control())
+}
+
+fn is_valid_port_str(port_str: &str) -> bool {
+    !port_str.is_empty()
+        && port_str.bytes().all(|b| b.is_ascii_digit())
+        && matches!(port_str.parse::<u16>(), Ok(p) if p > 0)
+}
+
+fn is_valid_host_port(bind: &str) -> bool {
+    if let Some(rest) = bind.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        let host = &rest[..end];
+        let Some(port_str) = rest[end + 1..].strip_prefix(':') else {
+            return false;
+        };
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        return is_valid_port_str(port_str);
+    }
+    let Some((host, port_str)) = bind.rsplit_once(':') else {
+        return false;
+    };
+    if host.is_empty() || host.contains(':') || host.chars().any(char::is_whitespace) {
+        return false;
+    }
+    is_valid_port_str(port_str)
+}
+
+fn has_parent_dir_traversal(path: &str) -> bool {
+    path.starts_with('/')
+        || path.starts_with('\\')
+        || Path::new(path).components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+        || path.split(['/', '\\']).any(|seg| seg == "..")
+}
+
 impl LaunchOptions {
     pub fn validate(&self) -> Result<(), ValidationError> {
         if !SUPPORTED_PROTOCOLS.contains(&self.protocol.as_str()) {
@@ -188,9 +274,57 @@ impl LaunchOptions {
         if self.client_data_file.is_empty() {
             return Err(ValidationError::EmptyClientDataFile);
         }
+        for (field, value) in [
+            ("username", self.username.as_str()),
+            ("socks-bind", self.socks_bind.as_str()),
+            ("http-bind", self.http_bind.as_str()),
+            ("server", self.server.as_str()),
+            ("secondary-dns-server", self.secondary_dns_server.as_str()),
+            ("auth-type", self.auth_type.as_str()),
+            ("login-domain", self.login_domain.as_str()),
+            ("client-data-file", self.client_data_file.as_str()),
+            ("eip-browser-program", self.eip_browser_program.as_str()),
+        ] {
+            if has_control_chars(value) {
+                return Err(ValidationError::InvalidControlChars(field));
+            }
+        }
+        if self
+            .eip_browser_args
+            .iter()
+            .any(|arg| has_control_chars(arg))
+        {
+            return Err(ValidationError::InvalidControlChars("eip-browser-args"));
+        }
+        if self
+            .process_proxy_processes
+            .iter()
+            .any(|proc_name| has_control_chars(proc_name))
+        {
+            return Err(ValidationError::InvalidControlChars(
+                "process-proxy-processes",
+            ));
+        }
+        if !is_valid_host_port(&self.socks_bind) {
+            return Err(ValidationError::InvalidSocksBind(self.socks_bind.clone()));
+        }
+        if !is_valid_host_port(&self.http_bind) {
+            return Err(ValidationError::InvalidHttpBind(self.http_bind.clone()));
+        }
+        if has_parent_dir_traversal(&self.client_data_file) {
+            return Err(ValidationError::InvalidClientDataFile);
+        }
         Ok(())
     }
 
+    /// Arguments for the `zju-connect` child.
+    ///
+    /// The password is deliberately **not** here. It travels in a private config
+    /// file instead (see [`Self::write_private_config`]), for one reason: the
+    /// argv of any process on the machine is world-readable — `/proc/<pid>/cmdline`,
+    /// `ps`, WMI `Win32_Process.CommandLine` — so a `-password <secret>` argument
+    /// leaks the VPN credential to every local user for as long as the tunnel is
+    /// up, and into shell history and process-monitoring agents on top of that.
     pub fn build_args(&self, captcha_path: &str) -> Vec<String> {
         let mut args = vec![
             "-protocol".into(),
@@ -201,8 +335,6 @@ impl LaunchOptions {
             self.port.to_string(),
             "-username".into(),
             self.username.clone(),
-            "-password".into(),
-            self.password.clone(),
             "-disable-zju-config".into(),
             "-socks-bind".into(),
             self.socks_bind.clone(),
@@ -234,6 +366,60 @@ impl LaunchOptions {
         }
         args
     }
+
+    /// Write the private config file that carries the password, and return the
+    /// path to pass as `--config`.
+    ///
+    /// `zju-connect` reads TOML from `--config` (or the `ZJU_CONNECT_CONFIG`
+    /// environment variable) and accepts `password` as a key there; every other
+    /// option stays on the command line, where it is not secret. The file is
+    /// written through [`crate::backend::fs_util::write_private`], so it is
+    /// `0o600` on Unix and carries a user-only DACL on Windows even for a
+    /// portable install, and the caller deletes it as soon as the child exits.
+    ///
+    /// The TOML is built by hand rather than pulled in via a `toml` dependency:
+    /// one key with a properly escaped string does not justify the crate, and the
+    /// escaping rules are small enough to state and test explicitly. Upstream
+    /// rejects unknown keys (`rejectUnknownKeys` in its `init.go`), so this file
+    /// must contain `password` and nothing else.
+    pub fn write_private_config(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let payload = self.private_config_toml();
+        crate::backend::fs_util::write_private(path, payload.as_bytes())
+    }
+
+    /// The TOML body of [`Self::write_private_config`], exposed for tests.
+    pub fn private_config_toml(&self) -> String {
+        format!(
+            "password = \"{}\"\n",
+            escape_toml_basic_string(&self.password)
+        )
+    }
+}
+
+/// Escape a value for a TOML *basic string* (`"..."`).
+///
+/// Everything TOML requires to be escaped is escaped. A raw newline, carriage
+/// return or other C0 control character cannot appear inside a basic string
+/// without an escape, so those are passed through as the documented escapes
+/// rather than rejected — a password containing one still round-trips.
+fn escape_toml_basic_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            ch if (ch as u32) < 0x20 || ch == '\u{7f}' => {
+                out.push_str(&format!("\\u{:04X}", ch as u32));
+            }
+            ch => out.push(ch),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -246,6 +432,20 @@ mod tests {
             password: "secret".into(),
             ..normalize_launch_options(LaunchOptions::default())
         }
+    }
+
+    #[test]
+    fn debug_redacts_non_empty_password() {
+        let opts = populated_options();
+        let rendered = format!("{opts:?}");
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(!rendered.contains("secret"));
+
+        let mut empty_pw = populated_options();
+        empty_pw.password.clear();
+        let rendered_empty = format!("{empty_pw:?}");
+        assert!(!rendered_empty.contains("[REDACTED]"));
+        assert!(rendered_empty.contains("password: \"\""));
     }
 
     #[test]
@@ -320,6 +520,94 @@ mod tests {
     }
 
     #[test]
+    fn launch_options_validate_rejects_control_chars() {
+        let mut opts = populated_options();
+        opts.username = "alice\nbob".into();
+        assert_eq!(
+            opts.validate(),
+            Err(ValidationError::InvalidControlChars("username"))
+        );
+
+        let mut opts = populated_options();
+        opts.server = "vpn\0.example.com".into();
+        assert_eq!(
+            opts.validate(),
+            Err(ValidationError::InvalidControlChars("server"))
+        );
+
+        let mut opts = populated_options();
+        opts.eip_browser_args = vec!["--flag\r".into()];
+        assert_eq!(
+            opts.validate(),
+            Err(ValidationError::InvalidControlChars("eip-browser-args"))
+        );
+
+        let mut opts = populated_options();
+        opts.process_proxy_processes = vec!["app\x00.exe".into()];
+        assert_eq!(
+            opts.validate(),
+            Err(ValidationError::InvalidControlChars(
+                "process-proxy-processes"
+            ))
+        );
+    }
+
+    #[test]
+    fn launch_options_validate_checks_bind_addresses_and_traversal() {
+        let mut opts = populated_options();
+        opts.socks_bind = "[::1]:1080".into();
+        opts.http_bind = "0.0.0.0:8888".into();
+        assert!(opts.validate().is_ok());
+
+        for bad in [
+            "127.0.0.1",
+            "127.0.0.1:0",
+            "127.0.0.1:70000",
+            ":1080",
+            "[::1]",
+        ] {
+            let mut opts = populated_options();
+            opts.socks_bind = bad.into();
+            assert_eq!(
+                opts.validate(),
+                Err(ValidationError::InvalidSocksBind(bad.into()))
+            );
+        }
+
+        let mut opts = populated_options();
+        opts.http_bind = "not_a_bind".into();
+        assert_eq!(
+            opts.validate(),
+            Err(ValidationError::InvalidHttpBind("not_a_bind".into()))
+        );
+
+        for bad_path in ["../escape.json", "sub/../../escape.json", r"..\escape.json"] {
+            let mut opts = populated_options();
+            opts.client_data_file = bad_path.into();
+            assert_eq!(opts.validate(), Err(ValidationError::InvalidClientDataFile));
+        }
+
+        // Absolute paths are rejected outright: `proxy::manager` resolves the
+        // stored relative name against the app dir, so an absolute value can
+        // only have come from a tampered settings file or request body.
+        for bad_path in ["/etc/passwd", r"\\server\share\x.json"] {
+            let mut opts = populated_options();
+            opts.client_data_file = bad_path.into();
+            assert_eq!(opts.validate(), Err(ValidationError::InvalidClientDataFile));
+        }
+
+        // The *relative* form the UI and settings store actually use must pass,
+        // including a nested one: `proxy::manager` validates before it joins the
+        // app dir, so rejecting a legitimate relative name here would break
+        // every start.
+        for good_path in ["client_data.json", "nested/client_data.json"] {
+            let mut opts = populated_options();
+            opts.client_data_file = good_path.into();
+            assert!(opts.validate().is_ok(), "{good_path} must be accepted");
+        }
+    }
+
+    #[test]
     fn build_args() {
         let opts = LaunchOptions {
             username: "alice".into(),
@@ -339,8 +627,6 @@ mod tests {
             "443",
             "-username",
             "alice",
-            "-password",
-            "p@ss",
             "-disable-zju-config",
             "-socks-bind",
             "127.0.0.1:1080",
@@ -377,5 +663,67 @@ mod tests {
         assert!(!args.iter().any(|a| a == "-debug-dump"));
         assert!(!args.iter().any(|a| a == "-graph-code-file"));
         assert_eq!(args.first().map(String::as_str), Some("-protocol"));
+    }
+
+    #[test]
+    fn build_args_never_carries_the_password() {
+        // The whole point of the private config file: `ps` and
+        // `/proc/<pid>/cmdline` must not reveal the credential.
+        let opts = populated_options();
+        let args = opts.build_args("gui_captcha.png");
+        assert!(
+            !args.iter().any(|arg| arg == "secret"),
+            "the password leaked into argv: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "-password"),
+            "the -password flag must never be emitted: {args:?}"
+        );
+        // Everything that is not secret still goes on the command line.
+        assert!(args.iter().any(|arg| arg == "-username"));
+        assert!(args.iter().any(|arg| arg == "alice"));
+    }
+
+    #[test]
+    fn private_config_toml_is_just_the_password() {
+        let opts = populated_options();
+        assert_eq!(opts.private_config_toml(), "password = \"secret\"\n");
+    }
+
+    #[test]
+    fn private_config_toml_escapes_special_characters() {
+        let mut opts = populated_options();
+        opts.password = "a\"b\\c\nd\te".into();
+        assert_eq!(
+            opts.private_config_toml(),
+            "password = \"a\\\"b\\\\c\\nd\\te\"\n"
+        );
+    }
+
+    #[test]
+    fn private_config_toml_escapes_control_characters() {
+        let mut opts = populated_options();
+        opts.password = "\u{7}\u{7f}".into();
+        assert_eq!(
+            opts.private_config_toml(),
+            "password = \"\\u0007\\u007F\"\n"
+        );
+    }
+
+    #[test]
+    fn write_private_config_produces_a_private_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gui_child.toml");
+        populated_options().write_private_config(&path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "password = \"secret\"\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "the child config must not be world-readable");
+        }
     }
 }

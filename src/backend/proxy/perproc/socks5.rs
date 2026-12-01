@@ -115,7 +115,7 @@ impl fmt::Display for SocksError {
             SocksError::Protocol(msg) => write!(f, "SOCKS5 protocol error: {msg}"),
             SocksError::Rejected { code, destination } => write!(
                 f,
-                "SOCKS5 refused CONNECT to {destination}: {} (reply {code:#04x})",
+                "SOCKS5 refused request for {destination}: {} (reply {code:#04x})",
                 reply_reason(*code)
             ),
             SocksError::NotConfigured => write!(f, "no SOCKS5 proxy configured"),
@@ -195,14 +195,37 @@ async fn handshake(
 ///
 /// Shared by `CONNECT` and `UDP ASSOCIATE`: both start with the same greeting, and
 /// a second hand-written copy of it would drift.
+/// Resolve a wildcard bind address (`0.0.0.0` / `[::]`) to loopback before
+/// calling `TcpStream::connect`: Winsock rejects `connect(INADDR_ANY)` with
+/// `WSAEADDRNOTAVAIL`.
+fn dial_addr(addr: SocketAddr) -> SocketAddr {
+    let ip = super::relay::canonical_ip(addr.ip());
+    let resolved = if ip.is_unspecified() {
+        match ip {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        }
+    } else {
+        ip
+    };
+    SocketAddr::new(resolved, addr.port())
+}
+
 async fn open_control_stream(proxy: &Proxy, addr: SocketAddr) -> Result<TcpStream, SocksError> {
-    let mut stream = TcpStream::connect(addr).await.map_err(|err| {
+    let target = dial_addr(addr);
+    let mut stream = TcpStream::connect(target).await.map_err(|err| {
         SocksError::Io(io::Error::new(
             err.kind(),
-            format!("connect to {addr}: {err}"),
+            format!("connect to {target}: {err}"),
         ))
     })?;
     stream.set_nodelay(true).ok();
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(10));
+    let sock = socket2::SockRef::from(&stream);
+    let _ = sock.set_keepalive(true);
+    let _ = sock.set_tcp_keepalive(&ka);
 
     // Greeting: offer both methods so an authenticated listener still works.
     let methods: &[u8] = if proxy.needs_auth() {
@@ -261,7 +284,7 @@ fn request_for(command: u8, target: &Target) -> Result<Vec<u8>, SocksError> {
             request.push(bytes.len() as u8);
             request.extend_from_slice(bytes);
         }
-        None => match target.ip {
+        None => match super::relay::canonical_ip(target.ip) {
             IpAddr::V4(ip) => {
                 request.push(ATYP_IPV4);
                 request.extend_from_slice(&ip.octets());
@@ -292,6 +315,9 @@ async fn read_reply_head(stream: &mut TcpStream) -> Result<(u8, Option<SocketAdd
         )));
     }
     let code = head[1];
+    if code != 0 {
+        return Ok((code, None));
+    }
     match head[3] {
         ATYP_IPV4 => {
             let mut body = [0u8; 6];
@@ -412,23 +438,44 @@ impl UdpAssociation {
     /// A closed association makes every datagram silently disappear on the proxy
     /// side, so the UDP relay polls this to decide when to re-associate instead
     /// of forwarding into a dead session.
+    #[cfg(test)]
     pub fn is_alive(&mut self) -> bool {
         // `try_read` on a stream with nothing pending reports `WouldBlock` while
         // the peer is alive and `Ok(0)`/an error once it closed.
         let mut probe = [0u8; 1];
         matches!(
             self.control.try_read(&mut probe),
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock
+            Err(err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
         )
+    }
+
+    /// Wait asynchronously until the TCP control stream closes or errors.
+    pub async fn closed(&mut self) {
+        let mut probe = [0u8; 64];
+        loop {
+            match self.control.read(&mut probe).await {
+                Ok(0) => return,
+                Ok(_) => continue,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return,
+            }
+        }
     }
 }
 
 async fn associate(proxy: &Proxy, addr: SocketAddr) -> Result<UdpAssociation, SocksError> {
     let mut stream = open_control_stream(proxy, addr).await?;
-    // DST.ADDR = 0.0.0.0, DST.PORT = 0: "I will send from an address I do not know
-    // yet", which is what a client behind any NAT must say.
-    let request = [VERSION, CMD_ASSOCIATE, 0x00, ATYP_IPV4, 0, 0, 0, 0, 0, 0];
-    stream.write_all(&request).await?;
+    // DST.ADDR = 0.0.0.0 / ::, DST.PORT = 0: match the control stream's family.
+    if addr.is_ipv6() {
+        let mut request = [0u8; 22];
+        request[0] = VERSION;
+        request[1] = CMD_ASSOCIATE;
+        request[3] = ATYP_IPV6;
+        stream.write_all(&request).await?;
+    } else {
+        let request = [VERSION, CMD_ASSOCIATE, 0x00, ATYP_IPV4, 0, 0, 0, 0, 0, 0];
+        stream.write_all(&request).await?;
+    }
     let (code, relay) = read_reply_head(&mut stream).await?;
     if code != 0 {
         return Err(SocksError::Rejected {
@@ -439,13 +486,34 @@ async fn associate(proxy: &Proxy, addr: SocketAddr) -> Result<UdpAssociation, So
     let relay = relay.ok_or_else(|| {
         SocksError::Protocol("UDP ASSOCIATE reply carried no relay address".to_string())
     })?;
+    if relay.port() == 0 {
+        return Err(SocksError::Protocol(
+            "UDP ASSOCIATE reply carried port 0".to_string(),
+        ));
+    }
     // A proxy on another host may answer with a wildcard address meaning "send it
-    // to me". 0.0.0.0 is not a usable destination, so fall back to the proxy's own
-    // address with the returned port.
-    let relay = if relay.ip().is_unspecified() {
-        SocketAddr::new(addr.ip(), relay.port())
+    // to me". A dual-stack proxy bound to `[::]` can accept IPv4 datagrams on the
+    // control host's IPv4 address, whereas `0.0.0.0` cannot be reached over IPv6.
+    let relay_ip = super::relay::canonical_ip(relay.ip());
+    let proxy_ip = super::relay::canonical_ip(addr.ip());
+    let relay = if relay_ip.is_unspecified() {
+        if relay_ip.is_ipv4() && proxy_ip.is_ipv6() {
+            return Err(SocksError::Protocol(
+                "UDP ASSOCIATE wildcard relay address family mismatches proxy address".to_string(),
+            ));
+        }
+        let target_ip = if proxy_ip.is_unspecified() {
+            if proxy_ip.is_ipv6() {
+                IpAddr::V6(Ipv6Addr::LOCALHOST)
+            } else {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            }
+        } else {
+            proxy_ip
+        };
+        SocketAddr::new(target_ip, relay.port())
     } else {
-        relay
+        SocketAddr::new(relay_ip, relay.port())
     };
     Ok(UdpAssociation {
         control: stream,
@@ -464,7 +532,7 @@ pub const UDP_HEADER_MAX: usize = 22;
 pub fn encode_datagram(target: &Target, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(UDP_HEADER_MAX + payload.len());
     out.extend_from_slice(&[0x00, 0x00, 0x00]); // RSV, RSV, FRAG
-    match target.ip {
+    match super::relay::canonical_ip(target.ip) {
         IpAddr::V4(ip) => {
             out.push(ATYP_IPV4);
             out.extend_from_slice(&ip.octets());
@@ -893,5 +961,44 @@ mod tests {
             .await
             .expect_err("no proxy configured");
         assert!(matches!(err, SocksError::NotConfigured));
+    }
+
+    #[test]
+    fn dial_addr_maps_wildcard_binds_to_loopback() {
+        // Winsock rejects `connect(INADDR_ANY)` with WSAEADDRNOTAVAIL, so a
+        // proxy configured as `0.0.0.0:1080` (LAN-shared mode) must be dialled
+        // on loopback instead of failing every forward.
+        assert_eq!(
+            dial_addr(SocketAddr::from(([0, 0, 0, 0], 1080))),
+            SocketAddr::from(([127, 0, 0, 1], 1080))
+        );
+        assert_eq!(
+            dial_addr(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 1081))),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, 1081))
+        );
+    }
+
+    #[test]
+    fn dial_addr_canonicalises_ipv4_mapped_addresses() {
+        // `::ffff:127.0.0.1` and `::ffff:0.0.0.0` are the same IPv4 endpoint;
+        // without canonicalisation the wildcard check above would miss the
+        // mapped form and the control stream would be dialled at `::ffff:0.0.0.0`.
+        assert_eq!(
+            dial_addr("[::ffff:0.0.0.0]:1080".parse().unwrap()),
+            SocketAddr::from(([127, 0, 0, 1], 1080))
+        );
+        let mapped_loopback: SocketAddr = "[::ffff:127.0.0.1]:1080".parse().unwrap();
+        assert_eq!(
+            dial_addr(mapped_loopback),
+            SocketAddr::from(([127, 0, 0, 1], 1080))
+        );
+    }
+
+    #[test]
+    fn dial_addr_leaves_ordinary_addresses_alone() {
+        let lan: SocketAddr = "192.168.1.5:1080".parse().unwrap();
+        assert_eq!(dial_addr(lan), lan);
+        let v6: SocketAddr = "[2001:db8::1]:1080".parse().unwrap();
+        assert_eq!(dial_addr(v6), v6);
     }
 }

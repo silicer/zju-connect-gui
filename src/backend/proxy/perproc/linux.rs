@@ -104,6 +104,12 @@ const PORT_DST_TTL: Duration = Duration::from_secs(60);
 /// unproxied. The margin above the idle timeout covers the sweep interval.
 const UDP_PORT_DST_TTL: Duration = Duration::from_secs(360);
 
+/// Upper bound on the userspace restamp table ([`PortResolver::udp_refresh`]).
+///
+/// One entry per datagram source port that ever received a reply; the periodic
+/// sweep prunes them, and this cap bounds the table between sweeps.
+const UDP_REFRESH_MAX: usize = 16_384;
+
 /// How long the UDP relay's receive thread waits before re-checking whether it
 /// should stop.
 ///
@@ -200,24 +206,48 @@ fn acting_uid() -> Option<u32> {
     invoking_uid()
 }
 
-/// uid/gid/home of the invoking account, resolved through `/etc/passwd`.
+/// uid/gid/home of the invoking account, resolved through NSS (`getpwuid_r`).
 pub(crate) fn acting_account() -> Option<ActingAccount> {
     let uid = invoking_uid()?;
-    let passwd = fs::read_to_string("/etc/passwd").ok()?;
-    passwd.lines().find_map(|line| {
-        let mut fields = line.split(':');
-        fields.next()?; // account name
-        fields.next()?; // password placeholder
-        let uid_field: u32 = fields.next()?.trim().parse().ok()?;
-        let gid_field: u32 = fields.next()?.trim().parse().ok()?;
-        fields.next()?; // gecos
-        let home = fields.next()?.trim().to_string();
-        (uid_field == uid).then(|| ActingAccount {
-            uid,
-            gid: gid_field,
-            home: (!home.is_empty()).then_some(home),
-        })
+    let acc = crate::backend::fs_util::unix_account_for_uid(uid)?;
+    Some(ActingAccount {
+        uid: acc.uid,
+        gid: acc.gid,
+        home: acc.home,
     })
+}
+
+/// Hardcoded inode number of the initial (root) PID namespace since Linux 3.8
+/// (`PROC_PID_INIT_INO` in `include/linux/proc_ns.h`).
+const PROC_PID_INIT_INO: u64 = 0xEFFF_FFFC;
+
+fn parse_pid_ns_inode(link: &std::path::Path) -> Option<u64> {
+    let text = link.to_str()?;
+    text.strip_prefix("pid:[")?.strip_suffix(']')?.parse().ok()
+}
+
+/// True when this process is not in the initial PID namespace.
+///
+/// `bpf_get_current_pid_tgid()` always reports the pid in the **initial** PID
+/// namespace, whereas `/proc/<pid>` inside a container uses the container's own
+/// numbering. Comparing `/proc/self/ns/pid` with `/proc/1/ns/pid` alone is not
+/// enough because a container's `/proc/1` is its own PID 1 in the same namespace;
+/// checking against `PROC_PID_INIT_INO` catches standard containers too.
+fn in_foreign_pid_namespace() -> bool {
+    let Ok(own) = fs::read_link("/proc/self/ns/pid") else {
+        return false;
+    };
+    if let Some(ino) = parse_pid_ns_inode(&own) {
+        if ino != PROC_PID_INIT_INO {
+            return true;
+        }
+    }
+    if let Ok(init) = fs::read_link("/proc/1/ns/pid") {
+        if own != init {
+            return true;
+        }
+    }
+    false
 }
 
 /// uid exported by the tool that performed the elevation.
@@ -365,21 +395,19 @@ fn session_ancestor(relative: &str) -> Option<String> {
     None
 }
 
-/// Absolute path of a thread group's executable, following `/proc/<tgid>/exe`.
-/// Executable name for a thread group: the `exe` symlink's file name when
-/// readable (untruncated, unlike `comm`), else `comm`.
+/// Executable path for a thread group: the `/proc/<tgid>/exe` symlink target
+/// (untruncated, with any trailing `" (deleted)"` marker stripped) when
+/// readable, falling back to `/proc/<tgid>/comm` when `read_link` fails.
 fn read_process_name(tgid: u32) -> Option<String> {
     if let Ok(target) = fs::read_link(format!("/proc/{tgid}/exe")) {
-        if let Some(name) = target.file_name() {
-            let name = name.to_string_lossy().to_string();
-            // An executable replaced on disk while it is running shows up as
-            // `/usr/bin/xfreerdp (deleted)`. Matching that against the process list
-            // fails, and the failure is silent — the process simply stops being
-            // proxied after an update — so the marker has to go.
-            let name = name.strip_suffix(" (deleted)").unwrap_or(&name);
-            if !name.is_empty() {
-                return Some(name.to_string());
-            }
+        let raw = target.to_string_lossy();
+        // An executable replaced on disk while it is running shows up as
+        // `/usr/bin/xfreerdp (deleted)`. Matching that against the process list
+        // fails, and the failure is silent — the process simply stops being
+        // proxied after an update — so the marker has to go.
+        let path = raw.strip_suffix(" (deleted)").unwrap_or(&raw);
+        if !path.is_empty() {
+            return Some(path.to_string());
         }
     }
     let comm = fs::read_to_string(format!("/proc/{tgid}/comm")).ok()?;
@@ -400,8 +428,8 @@ fn read_process_name(tgid: u32) -> Option<String> {
 /// series — with the old offsets the program would happily read four bytes of the
 /// wrong field, and a garbage pid would then be *added to the allowlist*.
 ///
-/// `None` (no tracefs, unreadable, field renamed) simply leaves `FORK_CHILD_OFFSET`
-/// at zero; the eBPF side then returns immediately instead of reading offset 0.
+/// `None` (no tracefs, unreadable, field renamed) skips attaching any
+/// `sched_process_fork` program so no no-op hook runs on every `clone()`.
 fn fork_child_offset() -> Option<u32> {
     for root in ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"] {
         let path = format!("{root}/events/sched/sched_process_fork/format");
@@ -536,32 +564,31 @@ fn attach_sched_tracepoints(ebpf: &mut Ebpf) -> Result<(), String> {
     // `note_fork` is independent: it extends the selection to a child that never
     // execs (a daemon forking workers, which no exec tracepoint ever reports), and
     // losing just this one only means such children wait for the 10 s scan.
-    let Some(offset) = fork_child_offset() else {
-        log::debug!(
-            "per-process proxy: the kernel does not expose a sched_process_fork format; \
-             children that never exec will not be picked up until the next scan"
-        );
-        return Ok(());
+    let fork_program = match fork_child_offset() {
+        Some(20) => "note_fork_off20",
+        Some(44) => "note_fork_off44",
+        Some(other) => {
+            log::warn!(
+                "per-process proxy: unsupported sched_process_fork child_pid offset {other}; \
+                 children that never exec will still be picked up by the periodic /proc scan"
+            );
+            return Ok(());
+        }
+        None => {
+            log::warn!(
+                "per-process proxy: the kernel does not expose a sched_process_fork format; \
+                 children that never exec will still be picked up by the periodic /proc scan"
+            );
+            return Ok(());
+        }
     };
-    if let Err(err) = set_fork_child_offset(ebpf, offset) {
-        log::warn!("per-process proxy: {err}; children that never exec will not be proxied");
-        return Ok(());
-    }
-    if let Err(err) = load_and_attach_tracepoint(ebpf, "note_fork", "sched_process_fork") {
-        log::warn!("per-process proxy: {err}; children that never exec will not be proxied");
+    if let Err(err) = load_and_attach_tracepoint(ebpf, fork_program, "sched_process_fork") {
+        log::warn!(
+            "per-process proxy: {err}; children that never exec will still be picked up by the \
+             periodic /proc scan"
+        );
     }
     Ok(())
-}
-
-/// Write the record offset `note_fork` reads `child_pid` from.
-fn set_fork_child_offset(ebpf: &mut Ebpf, offset: u32) -> Result<(), String> {
-    let mut map: aya::maps::Array<&mut MapData, u32> = ebpf
-        .map_mut("FORK_CHILD_OFFSET")
-        .ok_or("the eBPF map FORK_CHILD_OFFSET is missing from the object")?
-        .try_into()
-        .map_err(|err| format!("FORK_CHILD_OFFSET: {err}"))?;
-    map.set(0, offset, 0)
-        .map_err(|err| format!("cannot set FORK_CHILD_OFFSET: {err}"))
 }
 
 /// Load and attach one tracepoint program, returning the link so it can be undone.
@@ -611,25 +638,26 @@ fn spawn_exec_reader(
             let fd = ring.as_raw_fd();
             // SAFETY: `epoll_create1`/`epoll_ctl`/`epoll_wait` with a valid fd and a
             // properly sized event buffer; the epoll fd is closed on return.
+            use std::os::fd::{FromRawFd, OwnedFd};
             unsafe {
-                let epfd = libc::epoll_create1(libc::EPOLL_CLOEXEC);
-                if epfd < 0 {
+                let raw_epfd = libc::epoll_create1(libc::EPOLL_CLOEXEC);
+                if raw_epfd < 0 {
                     log::warn!(
                         "per-process proxy: cannot create an epoll instance: {}",
                         std::io::Error::last_os_error()
                     );
                     return;
                 }
+                let epfd = OwnedFd::from_raw_fd(raw_epfd);
                 let mut event = libc::epoll_event {
                     events: libc::EPOLLIN as u32,
                     u64: 0,
                 };
-                if libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, &mut event) < 0 {
+                if libc::epoll_ctl(epfd.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut event) < 0 {
                     log::warn!(
                         "per-process proxy: cannot watch the exec ring buffer: {}",
                         std::io::Error::last_os_error()
                     );
-                    libc::close(epfd);
                     return;
                 }
                 let mut events = [libc::epoll_event { events: 0, u64: 0 }; 4];
@@ -637,9 +665,19 @@ fn spawn_exec_reader(
                     // Bounded wait: the thread must notice `running` going false even
                     // when no exec ever happens, and nothing wakes an epoll on a map
                     // that is being torn down.
-                    let ready = libc::epoll_wait(epfd, events.as_mut_ptr(), 4, 200);
-                    if ready <= 0 {
+                    let ready = libc::epoll_wait(epfd.as_raw_fd(), events.as_mut_ptr(), 4, 200);
+                    if ready == 0 {
                         continue;
+                    }
+                    if ready < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.raw_os_error() == Some(libc::EINTR) {
+                            continue;
+                        }
+                        log::warn!(
+                            "per-process proxy: epoll_wait failed on exec ring buffer: {err}"
+                        );
+                        break;
                     }
                     // Drain everything that is queued: one exec can produce one
                     // record, but a `make -j` produces thousands.
@@ -653,7 +691,6 @@ fn spawn_exec_reader(
                         }
                     }
                 }
-                libc::close(epfd);
             }
         })
 }
@@ -688,6 +725,18 @@ impl NameCache {
         Some(name)
     }
 
+    /// Record a freshly read name, overwriting whatever the cache held.
+    ///
+    /// `execve()` keeps the pid, so a cached name can outlive the image it named:
+    /// a shell that execs `zju-connect` would keep being described by the shell's
+    /// name for up to [`NAME_CACHE_TTL`], and the flow's route decision is taken
+    /// from exactly that name. The exec tracepoint knows when a pid's image
+    /// changed, so it pushes the new name in instead of waiting for the TTL.
+    fn remember(&self, tgid: u32, name: &str) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(tgid, (name.to_string(), monotonic_ns()));
+    }
+
     fn sweep(&self) {
         let now = monotonic_ns();
         let ttl = NAME_CACHE_TTL.as_nanos() as u64;
@@ -709,8 +758,20 @@ impl NameCache {
 /// which is correct: nothing can be redirected before the programs are attached.
 pub struct PortResolver {
     maps: Mutex<Option<ResolverMaps>>,
+    /// Userspace-only restamps for [`ResolverMaps::udp_port_dst`], keyed the same
+    /// way as that map.
+    ///
+    /// The activity timestamp has to be refreshed from userspace (see
+    /// [`Self::refresh_udp_destination`]), but writing the record back into the
+    /// kernel map is a read-modify-write: between the read and the
+    /// `BPF_EXIST` update the kernel may have rewritten the *destination*
+    /// (`sendmsg4` to a new peer), and the write-back would then silently put
+    /// the stale destination back. Keeping the timestamp here leaves the
+    /// kernel's record authoritative and makes the refresh a pure local
+    /// operation.
+    udp_refresh: Mutex<HashMap<u64, u64>>,
     policy: ProcessPolicy,
-    names: NameCache,
+    names: Arc<NameCache>,
     observer: Arc<dyn RelayObserver>,
 }
 
@@ -734,8 +795,9 @@ impl PortResolver {
     pub fn new(policy: ProcessPolicy, observer: Arc<dyn RelayObserver>) -> Self {
         Self {
             maps: Mutex::new(None),
+            udp_refresh: Mutex::new(HashMap::new()),
             policy,
-            names: NameCache::new(),
+            names: Arc::new(NameCache::new()),
             observer,
         }
     }
@@ -766,30 +828,62 @@ impl PortResolver {
         self.names.name(tgid)
     }
 
-    /// Restamp a UDP redirect record so it survives the periodic sweep.
+    /// Read a UDP redirect record.
     ///
     /// `recvmsg4` only runs when the application passes a `msg_name` — i.e. when it
     /// uses `recvfrom`. A `connect()`ed socket reading with `recv()`/`read()` fires no
-    /// hook at all, so without this the record ages out after
+    /// hook at all, so without a userspace restamp the record ages out after
     /// `UDP_PORT_DST_TTL` while the flow is still alive; userspace would then refuse
     /// every reply and the socket would silently time out.
     ///
     /// Called from both directions: the receive path restamps on the way out, and
     /// [`RelaySocketSink::deliver`] does the same for a flow that is only receiving.
     ///
-    /// The write is throttled: a datagram-per-write would contend on the map for
-    /// every packet, while the TTL is measured in tens of seconds.
+    /// The restamp is recorded in [`Self::udp_refresh`] rather than written back
+    /// into the map: the timestamp lives in the same `OrigDst` record as the
+    /// destination, so a read-modify-write could restore a destination that the
+    /// kernel rewrote in between (a `sendmsg4`/`connect4` to a different peer),
+    /// silently redirecting the flow's replies to the previous peer. The refresh
+    /// is throttled — a datagram-per-write would contend on the map for every
+    /// packet, while the TTL is measured in tens of seconds.
     fn refresh_udp_destination(&self, source_port: u16) -> Option<OrigDst> {
         const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+        let recorded = {
+            let mut guard = self.maps.lock().unwrap_or_else(|e| e.into_inner());
+            let maps = guard.as_mut()?;
+            maps.udp_port_dst
+                .get(&port_key(false, source_port), 0)
+                .ok()?
+        };
+        let mut refresh = self.udp_refresh.lock().unwrap_or_else(|e| e.into_inner());
         let now = monotonic_ns();
-        let mut guard = self.maps.lock().unwrap_or_else(|e| e.into_inner());
-        let maps = guard.as_mut()?;
-        let key = port_key(false, source_port);
-        let mut recorded = maps.udp_port_dst.get(&key, 0).ok()?;
         let interval = REFRESH_INTERVAL.as_nanos() as u64;
-        if now.saturating_sub(recorded.ts_ns) >= interval {
-            recorded.ts_ns = now;
-            let _ = maps.udp_port_dst.insert(key, recorded, 0);
+        let key = port_key(false, source_port);
+        let last = refresh.get(&key).copied().unwrap_or(recorded.ts_ns);
+        if now.saturating_sub(last) >= interval {
+            refresh.insert(key, now);
+        }
+        // Age out restamps for sockets that have gone away so a long session
+        // cannot accumulate one entry per ephemeral port ever used.
+        //
+        // `retain` alone is not a bound: a burst of fresh entries can leave the
+        // table above `UDP_REFRESH_MAX` with nothing to expire, and then every
+        // single call rescans the whole table. Evicting the oldest entries down
+        // to the cap after the retain makes the scan amortised — it runs once per
+        // insert that pushes the table over, not once per call.
+        if refresh.len() > UDP_REFRESH_MAX {
+            let ttl = UDP_PORT_DST_TTL.as_nanos() as u64;
+            refresh.retain(|_, stamped| now.saturating_sub(*stamped) <= ttl);
+            if refresh.len() > UDP_REFRESH_MAX {
+                let target = UDP_REFRESH_MAX * 3 / 4;
+                let excess = refresh.len() - target;
+                let mut entries: Vec<(u64, u64)> =
+                    refresh.iter().map(|(&k, &ts)| (k, ts)).collect();
+                entries.select_nth_unstable_by_key(excess - 1, |&(_, ts)| ts);
+                for (old_key, _) in entries.into_iter().take(excess) {
+                    refresh.remove(&old_key);
+                }
+            }
         }
         Some(recorded)
     }
@@ -844,7 +938,13 @@ impl FlowResolver for PortResolver {
         // window between a policy change and the next scan: the connection then
         // behaves exactly as it would have without us.
         let route = match &process {
-            Some(name) if self.policy.matches(name) => Route::Proxy,
+            Some(name)
+                if recorded.tgid != std::process::id()
+                    && !super::is_vpn_client(name)
+                    && self.policy.matches(name) =>
+            {
+                Route::Proxy
+            }
             _ => Route::Direct,
         };
         if route == Route::Direct {
@@ -869,6 +969,12 @@ impl FlowResolver for PortResolver {
 
     fn clear(&self) {
         let mut guard = self.maps.lock().unwrap_or_else(|e| e.into_inner());
+        // The restamps belong to the records being dropped below; a leftover
+        // entry would make a re-created record look freshly touched.
+        self.udp_refresh
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         if let Some(maps) = guard.as_mut() {
             let keys: Vec<u64> = maps.port_dst.keys().filter_map(|key| key.ok()).collect();
             for key in keys {
@@ -894,6 +1000,7 @@ impl FlowResolver for PortResolver {
     }
 
     fn sweep(&self) -> usize {
+        let mut expired_udp: Vec<u64> = Vec::new();
         let mut guard = self.maps.lock().unwrap_or_else(|e| e.into_inner());
         let dropped = match guard.as_mut() {
             Some(maps) => {
@@ -921,15 +1028,37 @@ impl FlowResolver for PortResolver {
                 // and evicting it would black-hole the socket rather than merely stop
                 // proxying it. A socket that keeps sending refreshes on every
                 // connect/sendmsg hook plus the userspace relay.
+                //
+                // The userspace restamp counts as an activity timestamp too: it lives
+                // in `udp_refresh` instead of the shared record, so without consulting
+                // it here a receive-only flow would still age out.
                 let udp_ttl = UDP_PORT_DST_TTL.as_nanos() as u64;
-                let stale = stale_keys(&maps.udp_port_dst, now, udp_ttl);
+                let restamps = self.udp_refresh.lock().unwrap_or_else(|e| e.into_inner());
+                let stale: Vec<u64> = maps
+                    .udp_port_dst
+                    .iter()
+                    .filter_map(|item| item.ok())
+                    .filter(|(key, value)| {
+                        let restamped = restamps.get(key).copied().unwrap_or(0);
+                        now.saturating_sub(restamped.max(value.ts_ns)) > udp_ttl
+                    })
+                    .map(|(key, _)| key)
+                    .collect();
+                drop(restamps);
                 for key in stale {
                     let _ = maps.udp_port_dst.remove(&key);
+                    expired_udp.push(key);
                 }
                 dropped
             }
             None => 0,
         };
+        if !expired_udp.is_empty() {
+            let mut restamps = self.udp_refresh.lock().unwrap_or_else(|e| e.into_inner());
+            for key in expired_udp {
+                restamps.remove(&key);
+            }
+        }
         self.names.sweep();
         dropped
     }
@@ -1045,6 +1174,9 @@ impl LinuxUdpRelay {
         while self.running.load(Ordering::Acquire) {
             match socket.recv_from(&mut buffer) {
                 Ok((len, peer)) => {
+                    if !peer.ip().is_loopback() {
+                        continue;
+                    }
                     // `refresh_udp_destination` also restamps the record: a socket
                     // reading with `recv()` fires no hook, so this is the only thing
                     // keeping the mapping alive for the flow's lifetime.
@@ -1063,6 +1195,13 @@ impl LinuxUdpRelay {
                     // copy through to our listener instead of to the real server, so
                     // dropping it here is what keeps it inside the tunnel.
                     let process = self.resolver.process_name(destination.tgid);
+                    let allowed = destination.tgid != std::process::id()
+                        && process.as_deref().is_some_and(|name| {
+                            !super::is_vpn_client(name) && self.resolver.policy().matches(name)
+                        });
+                    if !allowed {
+                        continue;
+                    }
                     self.pump.forward(
                         UdpFlowRequest {
                             key: UdpFlowKey {
@@ -1207,7 +1346,7 @@ fn stale_cookie_keys(map: &BpfHashMap<MapData, u64, OrigDst>, now: u64, ttl: u64
 /// Everything the interceptor owns once it is running.
 struct Inner {
     /// Dropping this detaches every program and unloads them from the kernel.
-    _ebpf: Ebpf,
+    ebpf: Mutex<Option<Ebpf>>,
     proxy_tgids: Mutex<BpfHashMap<MapData, u32, u8>>,
     /// Hard exclusions, indexed by slot (0 is this process, 1 is the VPN client
     /// and anything else that must never be redirected). Mirrors the kernel side.
@@ -1232,6 +1371,9 @@ struct Inner {
     /// pool); the kernel side then leaves every datagram direct instead of
     /// black-holing it, because `UDP_RELAY_PORT` stays unset.
     udp: Mutex<Option<Arc<LinuxUdpRelay>>>,
+    /// Shared with the [`PortResolver`]: a pid's image changes on `execve`, and the
+    /// resolver's UDP path decides a flow's route from this cache.
+    names: Arc<NameCache>,
 }
 
 impl Inner {
@@ -1263,6 +1405,7 @@ impl Inner {
                 continue;
             }
             if self.policy.matches(&name) {
+                self.names.remember(pid, &name);
                 wanted.insert(pid);
             }
         }
@@ -1334,6 +1477,10 @@ impl Inner {
         let Some(name) = read_process_name(pid) else {
             return false;
         };
+        // The image behind this pid may have just changed (`execve` keeps the
+        // pid), so overwrite the cached name now rather than letting the UDP path
+        // describe the process by its pre-exec name for up to `NAME_CACHE_TTL`.
+        self.names.remember(tgid, &name);
         // The VPN client is the SOCKS proxy we forward to. Excluding it by name
         // alone would not be enough — a `*` pattern matches it too, and redirecting
         // its upstream sockets would feed them back into our own relay — so its pid
@@ -1345,6 +1492,9 @@ impl Inner {
             return false;
         }
         let mut map = self.proxy_tgids.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.running.load(Ordering::Acquire) {
+            return false;
+        }
         if !self.policy.matches(&name) {
             let _ = (*map).remove(&pid);
             return false;
@@ -1363,29 +1513,25 @@ impl Inner {
     /// handful of them the array was full and the client was no longer excluded —
     /// and a recycled pid could then wrongly exclude an innocent process.
     fn assign_vpn_pid(&self, pid: u32) {
-        {
-            let mut current = self.vpn_pid.lock().unwrap_or_else(|e| e.into_inner());
-            *current = Some(pid);
-        }
-        // The slot is written unconditionally, not only when the pid changed: the
-        // slot and the recorded pid are two separate pieces of state, and skipping
-        // the write because `vpn_pid` already agrees would leave a slot that some
-        // other path (a reconciled exit, a previous clear) had zeroed — the client
-        // would then be un-excluded with nobody able to notice.
+        // Keep `vpn_pid` locked while updating `self_tgids` (consistent lock
+        // order: `vpn_pid` -> `self_tgids`) so `reconcile_vpn_pid` cannot zero
+        // the slot after we set it.
+        let mut current = self.vpn_pid.lock().unwrap_or_else(|e| e.into_inner());
+        *current = Some(pid);
         let mut slots = self.self_tgids.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(err) = slots.set(VPN_SLOT, pid, 0) {
             log::warn!("per-process proxy: cannot exclude the VPN client pid {pid}: {err}");
         }
+        drop(slots);
+        drop(current);
+        let mut allowlist = self.proxy_tgids.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = (*allowlist).remove(&pid);
     }
 
     /// Drop the VPN client exclusion once its process is gone.
     ///
     /// Without this a recycled pid would be excluded forever, and the client's own
     /// reconnects would keep pointing at a dead pid.
-    ///
-    /// Only ever called with userspace's own recorded pid, so it cannot race the
-    /// kernel clearing a slot that a reconnect has already refilled — `note_exit`
-    /// deliberately leaves `SELF_TGIDS` alone for exactly that reason.
     fn reconcile_vpn_pid(&self) {
         let mut current = self.vpn_pid.lock().unwrap_or_else(|e| e.into_inner());
         let Some(pid) = *current else {
@@ -1395,7 +1541,6 @@ impl Inner {
             return;
         }
         *current = None;
-        drop(current);
         let mut slots = self.self_tgids.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(err) = slots.set(VPN_SLOT, 0u32, 0) {
             log::warn!("per-process proxy: cannot clear the VPN client slot: {err}");
@@ -1457,6 +1602,16 @@ impl LinuxInterceptor {
                 "the bundled eBPF object is missing: this build was produced without a nightly \
                  Rust toolchain (install nightly + rust-src + bpf-linker and rebuild), so \
                  per-process proxying cannot intercept anything"
+                    .to_string(),
+            ));
+        }
+        if in_foreign_pid_namespace() {
+            return Err(StartError::Platform(
+                "this process runs in a non-initial PID namespace (a container or a sandbox). The \
+                 eBPF programs report pids as the host namespace sees them, while /proc here uses \
+                 the inner numbering, so the process allowlist would select the wrong processes. \
+                 Run the application outside the container, or disable the per-process proxy and \
+                 use TUN mode."
                     .to_string(),
             ));
         }
@@ -1638,13 +1793,10 @@ impl LinuxInterceptor {
             }
         };
 
-        // From here on the kernel may redirect connections, so the resolver must be
-        // able to answer for them.
-        resolver.install(port_dst, cookie_dst, udp_port_dst);
-
         // UDP is set up before `Inner` exists, because every remaining use of `ebpf`
-        // has to happen before the object moves into it. The relay itself only needs
-        // the resolver, which was installed one line above.
+        // has to happen before the object moves into it. `PROXY_TGIDS` is still empty
+        // until `rescan()` runs, so no datagram can reach the relay before
+        // `resolver.install(...)` runs below.
         let udp = match udp_runtime {
             Some(runtime) => match LinuxUdpRelay::start(
                 resolver,
@@ -1738,7 +1890,7 @@ impl LinuxInterceptor {
 
         // The reader thread needs the `Arc`, so the handle is installed right after.
         let inner = Arc::new(Inner {
-            _ebpf: ebpf,
+            ebpf: Mutex::new(Some(ebpf)),
             proxy_tgids: Mutex::new(proxy_tgids),
             self_tgids: Mutex::new(self_tgids),
             vpn_pid: Mutex::new(None),
@@ -1749,6 +1901,7 @@ impl LinuxInterceptor {
             reader: Mutex::new(None),
             relay_has_v6,
             udp: Mutex::new(udp),
+            names: resolver.names.clone(),
         });
 
         // The VPN client was already running when the session started, so its pid is
@@ -1759,6 +1912,10 @@ impl LinuxInterceptor {
         if let Some(pid) = vpn_pid {
             inner.assign_vpn_pid(pid);
         }
+
+        // Install the resolver maps only after all fallible eBPF/UDP setup succeeded
+        // so a failed start-up never leaves half-initialised maps behind.
+        resolver.install(port_dst, cookie_dst, udp_port_dst);
 
         // A dedicated thread parks in `epoll` on the exec ring buffer. A tokio task
         // cannot be used here: creating the `AsyncFd` needs the object's fd, and the
@@ -1772,10 +1929,19 @@ impl LinuxInterceptor {
                 Ok(reader) => {
                     *inner.reader.lock().unwrap_or_else(|e| e.into_inner()) = Some(reader);
                 }
-                Err(err) => observer.log(format!(
-                    "per-process proxy: cannot watch for new processes ({err}); new programs \
-                     will only be picked up by the periodic scan"
-                )),
+                Err(err) => {
+                    // Tear down UDP and drop `inner` (and its `_ebpf`) so `note_exec`
+                    // and the other scheduler tracepoints are detached cleanly instead
+                    // of leaking events into an unread ring buffer.
+                    inner.running.store(false, Ordering::Release);
+                    if let Some(udp) = inner.udp.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        udp.stop();
+                    }
+                    *resolver.maps.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    return Err(StartError::Platform(format!(
+                        "cannot spawn the eBPF event reader thread: {err}"
+                    )));
+                }
             }
         }
 
@@ -1829,18 +1995,14 @@ impl super::Interceptor for LinuxInterceptor {
     }
 
     fn set_vpn_pid(&self, pid: Option<u32>) {
-        let mut current = self.inner.vpn_pid.lock().unwrap_or_else(|e| e.into_inner());
-        if *current == pid {
-            return;
-        }
         match pid {
-            Some(pid) => {
-                drop(current);
-                self.inner.assign_vpn_pid(pid);
-            }
+            Some(pid) => self.inner.assign_vpn_pid(pid),
             None => {
+                let mut current = self.inner.vpn_pid.lock().unwrap_or_else(|e| e.into_inner());
+                if current.is_none() {
+                    return;
+                }
                 *current = None;
-                drop(current);
                 // 0 means "no exclusion"; the kernel side treats 0 as unset.
                 let mut slots = self
                     .inner
@@ -1872,10 +2034,19 @@ impl super::Interceptor for LinuxInterceptor {
         // `running` under its own lock as a second line of defence.
         self.inner.stop_reader();
         self.inner.clear_allowlist();
-        // After the allowlist is empty the kernel stops redirecting datagrams, so the
-        // listener can go: any datagram still in flight arrives at a port nobody reads
-        // and the application sees one lost packet instead of a rewrite to a dead
-        // relay socket.
+        // Synchronously detach and unload every eBPF program instead of waiting
+        // for every `Arc<Inner>` clone (such as the periodic sweeper) to drop.
+        drop(
+            self.inner
+                .ebpf
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(),
+        );
+        // After the programs are detached the kernel stops redirecting datagrams, so
+        // the listener can go: any datagram still in flight arrives at a port nobody
+        // reads and the application sees one lost packet instead of a rewrite to a
+        // dead relay socket.
         if let Some(udp) = self
             .inner
             .udp
@@ -1914,6 +2085,27 @@ impl Drop for LinuxInterceptor {
 mod tests {
     use super::*;
 
+    #[test]
+    fn pid_namespace_inodes_parse_from_the_procfs_link() {
+        // `/proc/self/ns/pid` links to `pid:[4026531836]`; the number is the
+        // namespace inode, and the initial namespace has a fixed value.
+        assert_eq!(
+            parse_pid_ns_inode(std::path::Path::new("pid:[4026531836]")),
+            Some(0xEFFF_FFFC)
+        );
+        assert_eq!(
+            parse_pid_ns_inode(std::path::Path::new("pid:[4026532411]")),
+            Some(4026532411)
+        );
+        // Anything that is not the expected shape must be ignored, not guessed.
+        assert_eq!(parse_pid_ns_inode(std::path::Path::new("pid:[nope]")), None);
+        assert_eq!(
+            parse_pid_ns_inode(std::path::Path::new("net:[4026531836]")),
+            None
+        );
+        assert_eq!(parse_pid_ns_inode(std::path::Path::new("4026531836")), None);
+    }
+
     /// Maps and programs the userspace side looks up by name.
     ///
     /// This is the only check that can run without `CAP_BPF`: it parses the
@@ -1943,7 +2135,6 @@ mod tests {
             maps,
             [
                 "COOKIE_DST",
-                "FORK_CHILD_OFFSET",
                 "NEW_EVENTS",
                 "PORT_DST",
                 "PORT_POOL_BASE",
@@ -1966,7 +2157,8 @@ mod tests {
                 "getpeername4",
                 "note_exec",
                 "note_exit",
-                "note_fork",
+                "note_fork_off20",
+                "note_fork_off44",
                 "record_source_port",
                 "recvmsg4",
                 "sendmsg4"

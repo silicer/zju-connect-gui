@@ -67,13 +67,14 @@ pub struct DetectedBrowser {
 const FIREFOX_TOKENS: &[&str] = &["firefox", "librewolf", "waterfox", "tor-browser", "floorp"];
 /// Short Firefox-family names that must match exactly ("zen" is too generic
 /// to substring-match safely).
-const FIREFOX_EXACT_NAMES: &[&str] = &["zen", "zen-alpha", "zen-browser"];
+const FIREFOX_EXACT_NAMES: &[&str] = &["zen", "zen-alpha", "zen-browser", "zen browser"];
 /// Substring tokens identifying Chrome/Chromium-family binaries.
 const CHROME_TOKENS: &[&str] = &[
     "chrome",
     "chromium",
     "msedge",
     "microsoft-edge",
+    "microsoft edge",
     "brave",
     "vivaldi",
     "opera",
@@ -98,10 +99,19 @@ pub fn classify_browser(path: &str) -> Option<BrowserKind> {
     None
 }
 
-/// File stem of a path, tolerating both separators and stripping `.exe`.
+/// File stem of a path, tolerating both separators, trailing slashes, and
+/// stripping `.exe` or `.app` case-insensitively.
 fn file_stem_of(path: &str) -> &str {
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    name.strip_suffix(".exe").unwrap_or(name)
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    let name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    for ext in [".exe", ".app"] {
+        if let Some(stem_len) = name.len().checked_sub(ext.len()) {
+            if name.as_bytes()[stem_len..].eq_ignore_ascii_case(ext.as_bytes()) {
+                return &name[..stem_len];
+            }
+        }
+    }
+    name
 }
 
 /// Pretty display name for a known binary name / install path.
@@ -112,6 +122,7 @@ fn display_name(path: &str) -> String {
         ("chrome", "Chrome"),
         ("chromium", "Chromium"),
         ("microsoft-edge", "Microsoft Edge"),
+        ("microsoft edge", "Microsoft Edge"),
         ("msedge", "Microsoft Edge"),
         ("brave", "Brave"),
         ("vivaldi", "Vivaldi"),
@@ -458,7 +469,7 @@ fn macos_known_path_browsers(out: &mut Vec<DetectedBrowser>, seen: &mut HashSet<
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(unix)]
 fn shellexpand_home(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/") {
         if let Some(home) = std::env::var_os("HOME") {
@@ -506,7 +517,9 @@ const UNIX_FIREFOX_CANDIDATES: &[&str] = &[
 fn unix_path_browsers(out: &mut Vec<DetectedBrowser>, seen: &mut HashSet<String>) {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(paths) = std::env::var_os("PATH") {
-        dirs.extend(std::env::split_paths(&paths));
+        dirs.extend(
+            std::env::split_paths(&paths).filter(|p| !p.as_os_str().is_empty() && p.is_absolute()),
+        );
     }
     dirs.extend([
         PathBuf::from("/usr/local/bin"),
@@ -560,7 +573,8 @@ enum PickerOutcome {
 impl PickerOutcome {
     fn from_output(result: std::io::Result<std::process::Output>) -> Self {
         match result {
-            Err(_) => PickerOutcome::Missing,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => PickerOutcome::Missing,
+            Err(err) => PickerOutcome::Failed(err.to_string()),
             Ok(output) => Self::classify(output.status.success(), &output.stdout, &output.stderr),
         }
     }
@@ -580,15 +594,39 @@ impl PickerOutcome {
             };
         }
         // `zenity` exits 1 on "cancel" but also on an error, and `kdialog`/`yad`
-        // do the same; anything on stderr is the only way to tell them apart. A
-        // cancelled dialog is silent, a broken one explains itself.
-        let reason = String::from_utf8_lossy(stderr).trim().to_string();
-        if reason.is_empty() {
+        // do the same. Ignore benign GTK/Qt/Mesa warning lines that Linux
+        // desktops routinely print even when the dialog displayed normally.
+        let raw_stderr = String::from_utf8_lossy(stderr);
+        let meaningful: Vec<&str> = raw_stderr
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !is_benign_toolkit_warning(line))
+            .collect();
+        if meaningful.is_empty() {
             PickerOutcome::Cancelled
         } else {
-            PickerOutcome::Failed(reason)
+            PickerOutcome::Failed(meaningful.join(" | "))
         }
     }
+}
+
+// Must match `PickerOutcome::classify`'s gate exactly: that function is
+// `cfg(not(windows))`, so it compiles on macOS too and calls this helper. A
+// narrower gate here (`unix, not macOS`) leaves macOS with an unresolved name.
+#[cfg(not(target_os = "windows"))]
+fn is_benign_toolkit_warning(line: &str) -> bool {
+    line.contains("Gtk-Message:")
+        || line.contains("Gtk-WARNING")
+        || line.contains("Gdk-WARNING")
+        || line.contains("GLib-GIO-WARNING")
+        || line.starts_with("MESA-")
+        || line.starts_with("libEGL warning:")
+        || (line.starts_with("qt.qpa.")
+            && !line.contains("could not connect")
+            && !line.contains("Could not load")
+            && !line.contains("Failed to connect"))
+        || line.contains("dbind-WARNING")
+        || line.contains("Theme parsing error")
 }
 
 /// Open a native file-picker and let the user choose a browser executable.
@@ -635,6 +673,70 @@ fn windows_picker() -> Result<Option<String>, String> {
         .join("WindowsPowerShell")
         .join("v1.0")
         .join("powershell.exe");
+    // When elevated (TUN / per-process mode), never host WinForms' Explorer
+    // common dialog under an Administrator token. `CreateProcessWithTokenW`
+    // has no `bInheritHandles` flag for stdout pipes, so exchange the selected
+    // path through a short-lived private temp file accessible to both tokens.
+    if crate::backend::platform::is_process_elevated() {
+        use base64::Engine;
+        let fallback_dir =
+            crate::backend::paths::resolve_app_dir().unwrap_or_else(|_| std::env::temp_dir());
+        let base_dir = crate::backend::paths::resolve_data_dir(&fallback_dir);
+        let out_path = base_dir.join(format!(
+            ".zju_picker_{}_{:016x}.tmp",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        crate::backend::fs_util::write_private_for_user(&out_path, b"")
+            .map_err(|e| format!("无法创建文件选择器临时文件: {e}"))?;
+        struct TempCleanup(PathBuf);
+        impl Drop for TempCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = TempCleanup(out_path.clone());
+        // Pass the output path as Base64 (strictly [A-Za-z0-9+/=]) so neither
+        // ASCII nor Unicode quotes (e.g. U+2018/U+2019, which Windows PowerShell
+        // treats as string delimiters) can break out of the script literal.
+        let out_b64 =
+            base64::engine::general_purpose::STANDARD.encode(out_path.to_string_lossy().as_bytes());
+        let file_script = format!(
+            "$ErrorActionPreference = 'Stop'; try {{ \
+             $outPath = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{out_b64}')); \
+             Add-Type -AssemblyName System.Windows.Forms | Out-Null; \
+             $d = New-Object System.Windows.Forms.OpenFileDialog; \
+             $d.Title = '选择浏览器可执行文件'; \
+             $d.Filter = '可执行程序 (*.exe)|*.exe|所有文件 (*.*)|*.*'; \
+             if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ \
+             [System.IO.File]::WriteAllText($outPath, $d.FileName, [System.Text.UTF8Encoding]::new($false)) \
+             }} }} catch {{ exit 1 }}"
+        );
+        let argv = vec![
+            "-NoProfile".to_string(),
+            "-STA".to_string(),
+            "-NonInteractive".to_string(),
+            "-Command".to_string(),
+            file_script,
+        ];
+        let ps_str = powershell.to_string_lossy().into_owned();
+        let exit_code = crate::backend::platform::spawn_unelevated_and_wait(&ps_str, &argv)
+            .map_err(|e| format!("无法以普通用户权限启动文件对话框: {e}"))?;
+        let text = std::fs::read_to_string(&out_path)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        return if exit_code == 0 {
+            if text.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(text))
+            }
+        } else {
+            Err(format!("文件选择对话框执行失败 (exit code {exit_code})"))
+        };
+    }
+
     // Same value as `windivert::run_netsh`: a throwaway console helper we never
     // signal, so hiding its window is right.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -648,24 +750,43 @@ fn windows_picker() -> Result<Option<String>, String> {
         .output()
         .map_err(|e| format!("无法启动 PowerShell 文件对话框: {e}"))?;
     let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if output.status.success() && !text.is_empty() {
-        Ok(Some(text))
+    if output.status.success() {
+        if text.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(text))
+        }
     } else {
-        Ok(None) // user cancelled the dialog
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if stderr.is_empty() {
+            Ok(None)
+        } else {
+            Err(format!("文件选择对话框执行失败: {stderr}"))
+        }
     }
 }
 
 #[cfg(target_os = "macos")]
 fn macos_picker() -> Result<Option<String>, String> {
-    let output = std::process::Command::new("osascript")
-        .args([
-            "-e",
-            r#"POSIX path of (choose file with prompt "选择浏览器可执行文件")"#,
-        ])
+    let mut command = std::process::Command::new("/usr/bin/osascript");
+    command.args([
+        "-e",
+        r#"POSIX path of (choose file with prompt "选择浏览器可执行文件")"#,
+    ]);
+    crate::backend::external_links::deescalate(&mut command)
+        .map_err(|e| format!("无法以普通用户权限启动 macOS 文件对话框: {e}"))?;
+    let output = command
         .output()
         .map_err(|e| format!("无法启动 macOS 文件对话框: {e}"))?;
     match PickerOutcome::from_output(Ok(output)) {
-        PickerOutcome::Selected(path) => Ok(Some(path)),
+        PickerOutcome::Selected(path) => {
+            let trimmed = path.trim_end_matches('/');
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
         // `osascript` reports a dismissed dialog as exit code 1 with
         // `execution error: User canceled. (-128)` on stderr, which the generic
         // classifier ranks as a failure because the Linux helpers use stderr the
@@ -686,12 +807,23 @@ fn linux_picker() -> Result<Option<String>, String> {
     // already dismissed the first.
     let helpers: [(&str, &[&str]); 3] = [
         ("zenity", &["--file-selection", "--title", TITLE]),
-        ("kdialog", &["--getopenfilename", ".", "--title", TITLE]),
+        ("kdialog", &["--getopenfilename", "", "--title", TITLE]),
         ("yad", &["--file", "--title", TITLE]),
     ];
     let mut failure: Option<String> = None;
+    let elevated = crate::backend::platform::is_process_elevated();
     for (tool, args) in helpers {
-        let mut command = std::process::Command::new(tool);
+        // Resolve from trusted system directories first so an elevated fallback
+        // cannot be hijacked through a user-writable entry in PATH.
+        let resolved = [format!("/usr/bin/{tool}"), format!("/bin/{tool}")]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).is_file());
+        let program = match resolved {
+            Some(path) => path,
+            None if elevated => continue,
+            None => tool.to_string(),
+        };
+        let mut command = std::process::Command::new(&program);
         command.args(args);
         // Same de-elevation as `external_links::spawn_program`: this GUI usually
         // runs as root (TUN mode and the per-process proxy require it), and a
@@ -700,7 +832,9 @@ fn linux_picker() -> Result<Option<String>, String> {
         // window. A failure to de-escalate is not fatal here: a dialog that still
         // manages to connect to the display is better than no browse button.
         if let Err(err) = crate::backend::external_links::deescalate(&mut command) {
-            log::warn!("file picker will run with inherited privileges ({err})");
+            return Err(format!(
+                "无法以普通用户权限启动文件选择工具（{err}），请改用下方检测列表或手动填写路径"
+            ));
         }
         match PickerOutcome::from_output(command.output()) {
             PickerOutcome::Selected(path) => return Ok(Some(path)),
@@ -841,6 +975,62 @@ mod tests {
         ) {
             PickerOutcome::Failed(reason) => assert!(reason.contains("Connection refused")),
             _ => panic!("a helper that explains itself is not a cancel"),
+        }
+    }
+
+    #[test]
+    fn file_stem_strips_trailing_slashes_and_extensions_case_insensitively() {
+        assert_eq!(file_stem_of("/Applications/Firefox.app/"), "Firefox");
+        assert_eq!(
+            file_stem_of("/Applications/Microsoft Edge.app"),
+            "Microsoft Edge"
+        );
+        assert_eq!(
+            file_stem_of("/Applications/Zen Browser.APP/"),
+            "Zen Browser"
+        );
+        assert_eq!(
+            file_stem_of(r"C:\Program Files\Mozilla Firefox\FIREFOX.EXE"),
+            "FIREFOX"
+        );
+        assert_eq!(file_stem_of("/usr/bin/chrome"), "chrome");
+    }
+
+    #[test]
+    fn classify_recognizes_macos_app_bundles() {
+        assert_eq!(
+            classify_browser("/Applications/Microsoft Edge.app"),
+            Some(BrowserKind::Chrome)
+        );
+        assert_eq!(
+            display_name("/Applications/Microsoft Edge.app"),
+            "Microsoft Edge"
+        );
+        assert_eq!(
+            classify_browser("/Applications/Zen Browser.app"),
+            Some(BrowserKind::Firefox)
+        );
+        assert_eq!(
+            classify_browser("/Applications/Firefox.app/"),
+            Some(BrowserKind::Firefox)
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn benign_toolkit_warnings_filter_gtk_prefix_but_keep_fatal_qt_errors() {
+        let benign = "(zenity:123): Gtk-WARNING **: 10:00:00.000: Theme directory";
+        assert!(is_benign_toolkit_warning(benign));
+        assert!(matches!(
+            PickerOutcome::classify(false, b"", benign.as_bytes()),
+            PickerOutcome::Cancelled
+        ));
+
+        let fatal_qt = "qt.qpa.xcb: could not connect to display";
+        assert!(!is_benign_toolkit_warning(fatal_qt));
+        match PickerOutcome::classify(false, b"", fatal_qt.as_bytes()) {
+            PickerOutcome::Failed(reason) => assert!(reason.contains("could not connect")),
+            _ => panic!("fatal Qt display error must not be treated as a cancel"),
         }
     }
 }
