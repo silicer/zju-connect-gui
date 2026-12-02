@@ -170,13 +170,20 @@ The GUI never bundles its own VPN implementation: it spawns `bin/zju-connect`
 source** by `build-packages.yml`, not downloaded — the SCMCC gateway needs the
 `-login-mode` switch, which no upstream release binary carries.
 
-- Repo/branch: `silicer/zju-connect`, commit pinned by `ZJU_CONNECT_REF` at the
-  top of the workflow (currently the `scmcc` tip). Bump it only after the new tip
-  has been reviewed; a rebuild of the same GUI commit must ship the same core.
+- Repo/branch: `silicer/zju-connect`. `ZJU_CONNECT_REF` at the top of the
+  workflow names the `scmcc` branch, which is stable, so the build tracks its tip
+  rather than a pinned commit. That means two builds of the same GUI commit can
+  ship different cores — so the commit actually built is resolved at build time
+  (`git rev-parse HEAD` after checkout), printed in the log, and baked into the
+  version string. Never bake the ref name itself into the binary: with a branch
+  ref it would read `scmcc`, which identifies nothing. Point `ZJU_CONNECT_REF` at
+  a tag or SHA when reproducibility beats tracking.
 - Toolchain: `ZJU_CONNECT_GO_VERSION`; the core's `go.mod` requires 1.25.6.
 - Build: `CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -buildid= -X
-  main.zjuConnectVersion=<sha>"`. No cgo, so every target cross-compiles from any
-  runner.
+  main.zjuConnectVersion=<resolved sha>"`. No cgo, so every target cross-compiles
+  from any runner. The core's own upstream workflow also sets `-X
+  main.CommitID=<sha>`; we fold that into `zjuConnectVersion` instead, which the
+  startup banner and `zju-connect -version` both print.
 - `-login-mode` is always passed explicitly (`browser` by default, `device` when
   the UI's 客户端模式 box is ticked). Passing nothing would let the core's `auto`
   heuristic choose an identity the user did not ask for.

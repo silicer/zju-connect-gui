@@ -90,15 +90,19 @@ bin/zju-connect          # bin\zju-connect.exe on Windows
 ```
 
 The core is compiled from source at build time, from the `scmcc` branch of
-[silicer/zju-connect](https://github.com/silicer/zju-connect) pinned to a commit
-SHA in `build-packages.yml` (`ZJU_CONNECT_REF`); the build log prints the commit
-it used. It is built rather than downloaded because the SCMCC gateway needs the
-`-login-mode` switch (`browser` / `device`), which no upstream release binary
-carries — that switch is the GUI's 客户端模式 setting.
+[silicer/zju-connect](https://github.com/silicer/zju-connect) — a stable branch,
+so the build tracks its tip rather than a pinned commit. The commit actually used
+is resolved at build time, printed in the workflow log, and baked into the core's
+version string (`zju-connect -version` and the startup banner), so any package
+can be traced back to the exact source it contains. It is built rather than
+downloaded because the SCMCC gateway needs the `-login-mode` switch (`browser` /
+`device`), which no upstream release binary carries — that switch is the GUI's
+客户端模式 setting.
 
 The repository variables `ZJU_CONNECT_REPO`, `ZJU_CONNECT_REF` and
-`ZJU_CONNECT_GO_VERSION` override the pinned values without a code change when a
-new tip has been reviewed.
+`ZJU_CONNECT_GO_VERSION` override those values without a code change. Point
+`ZJU_CONNECT_REF` at a tag or a commit SHA when a reproducible build matters more
+than tracking the branch.
 
 Windows x86_64 additionally ships `windivert/` (`WinDivert.dll`,
 `WinDivert64.sys`). The per-process proxy installs the signed WinDivert driver as

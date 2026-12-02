@@ -25,10 +25,12 @@ env:
   # ── zju-connect core ──
   # Built from source rather than downloaded: the SCMCC gateway needs the
   # `-login-mode` switch, which upstream's release binaries do not carry.
-  # Pin the branch tip as a commit SHA so a rebuild of the same GUI commit ships
-  # the same core; move it forward only after the new tip has been reviewed.
+  # `scmcc` is a stable branch, so the build tracks its tip rather than a pinned
+  # commit. The commit actually used is resolved at build time and lands in the
+  # binary's version string (and the log), so a shipped package can always be
+  # traced back to the core source it contains.
   ZJU_CONNECT_REPO: "${{ vars.ZJU_CONNECT_REPO || 'silicer/zju-connect' }}"
-  ZJU_CONNECT_REF: "${{ vars.ZJU_CONNECT_REF || '2780109d74d654ac41291b4f352accfc3f93be77' }}" # scmcc
+  ZJU_CONNECT_REF: "${{ vars.ZJU_CONNECT_REF || 'scmcc' }}"
   # Read by the core's own build; `go 1.25.6` in its go.mod, so the toolchain has
   # to be at least that. Pinned for the same reason the eBPF nightly is.
   ZJU_CONNECT_GO_VERSION: "${{ vars.ZJU_CONNECT_GO_VERSION || '1.25.6' }}"
@@ -180,14 +182,17 @@ jobs:
           git clone --filter=blob:none --quiet \
             "https://github.com/${ZJU_CONNECT_REPO}.git" core-src
           git -C core-src checkout --quiet "$ZJU_CONNECT_REF"
-          # Print what was actually built, so the log pins the provenance of the
-          # binary inside the package.
-          echo "zju-connect core: $ZJU_CONNECT_REPO@$(git -C core-src rev-parse HEAD)"
+          # Resolve the ref to the commit that is actually being built. With a
+          # branch ref that is today's tip, so it has to be captured here and
+          # baked into the version string; this log line is what lets a shipped
+          # package be traced back to its core source.
+          core_sha=$(git -C core-src rev-parse HEAD)
+          echo "zju-connect core: $ZJU_CONNECT_REPO@$core_sha ($ZJU_CONNECT_REF)"
           # `-buildid=` and `-trimpath` keep the binary reproducible-ish and free
           # of runner paths; `-s -w` drops the symbol table, as upstream does.
           (
             cd core-src
-            version_flags="-X main.zjuConnectVersion=${ZJU_CONNECT_REF:0:12}"
+            version_flags="-X main.zjuConnectVersion=${core_sha:0:12}"
             go build -v -trimpath \
               -ldflags "-s -w -buildid= ${version_flags}" \
               -o ../core/zju-connect .
@@ -334,12 +339,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "git clone failed" }
           git -C core-src checkout --quiet $env:ZJU_CONNECT_REF
           if ($LASTEXITCODE -ne 0) { throw "git checkout $env:ZJU_CONNECT_REF failed" }
+          # Resolve the ref to the commit that is actually being built. With a
+          # branch ref that is today's tip, so it has to be captured here and
+          # baked into the version string; this log line is what lets a shipped
+          # package be traced back to its core source.
           $headSha = (git -C core-src rev-parse HEAD).Trim()
-          Write-Host "zju-connect core: $env:ZJU_CONNECT_REPO@$headSha"
+          Write-Host "zju-connect core: $env:ZJU_CONNECT_REPO@$headSha ($env:ZJU_CONNECT_REF)"
           New-Item -ItemType Directory -Force -Path core | Out-Null
           # `-buildid=` and `-trimpath` keep the binary reproducible-ish and free
           # of runner paths; `-s -w` drops the symbol table, as upstream does.
-          $versionFlags = "-X main.zjuConnectVersion=$($env:ZJU_CONNECT_REF.Substring(0,12))"
+          $versionFlags = "-X main.zjuConnectVersion=$($headSha.Substring(0,12))"
           Push-Location core-src
           try {
             go build -v -trimpath -ldflags "-s -w -buildid= $versionFlags" -o ..\core\zju-connect.exe .
@@ -435,12 +444,17 @@ jobs:
           git clone --filter=blob:none --quiet \
             "https://github.com/${ZJU_CONNECT_REPO}.git" core-src
           git -C core-src checkout --quiet "$ZJU_CONNECT_REF"
-          echo "zju-connect core: $ZJU_CONNECT_REPO@$(git -C core-src rev-parse HEAD)"
+          # Resolve the ref to the commit that is actually being built. With a
+          # branch ref that is today's tip, so it has to be captured here and
+          # baked into the version string; this log line is what lets a shipped
+          # package be traced back to its core source.
+          core_sha=$(git -C core-src rev-parse HEAD)
+          echo "zju-connect core: $ZJU_CONNECT_REPO@$core_sha ($ZJU_CONNECT_REF)"
           # `-buildid=` and `-trimpath` keep the binary reproducible-ish and free
           # of runner paths; `-s -w` drops the symbol table, as upstream does.
           (
             cd core-src
-            version_flags="-X main.zjuConnectVersion=${ZJU_CONNECT_REF:0:12}"
+            version_flags="-X main.zjuConnectVersion=${core_sha:0:12}"
             go build -v -trimpath \
               -ldflags "-s -w -buildid= ${version_flags}" \
               -o ../core/zju-connect .
