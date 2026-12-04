@@ -570,3 +570,68 @@ async fn origin_header_rejects_cross_origin_requests() {
         assert_eq!(code, 403, "Origin {bad_origin:?}");
     }
 }
+
+#[tokio::test]
+async fn quit_endpoint_waits_for_shutdown_completion_and_requires_auth() {
+    let (_tmp, server) = start_server().await;
+    let addr = format!("127.0.0.1:{}", server.port);
+    let host = format!("localhost:{}", server.port);
+    let token = server.token.clone();
+
+    // Missing token → 403.
+    let (code, _) = raw_request(
+        &addr,
+        &format!("POST /api/quit HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(code, 403);
+
+    // Valid token: /api/quit triggers `quit_rx` and waits until `quit_done_tx`
+    // reports teardown is complete before answering 200 OK.
+    let addr_for_req = addr.clone();
+    let host_for_req = host.clone();
+    let req_task = tokio::spawn(async move {
+        let mut stream = TcpStream::connect(&addr_for_req).await.unwrap();
+        let request = format!(
+            "POST /api/quit HTTP/1.1\r\nHost: {host_for_req}\r\nX-Auth-Token: {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk)).await {
+                Ok(Ok(0)) | Err(_) => break,
+                Ok(Ok(n)) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Ok(Err(_)) => break,
+            }
+        }
+        let text = String::from_utf8_lossy(&buf).to_string();
+        text.split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0)
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), server.quit_rx)
+        .await
+        .expect("quit_rx signaled")
+        .expect("quit_tx not dropped");
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !req_task.is_finished(),
+        "/api/quit should wait for quit_done_tx before returning"
+    );
+
+    server.quit_done_tx.send(true).unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(2), req_task)
+        .await
+        .expect("quit request completed")
+        .expect("quit task joined");
+    assert_eq!(status, 200);
+}

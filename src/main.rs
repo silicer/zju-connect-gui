@@ -26,16 +26,91 @@ const INSTANCE_LOCK_FILE: &str = "instance.lock";
 /// which can be delayed by a slow UAC consent prompt — allow several minutes.
 const ELEVATED_LOCK_WAIT: Duration = Duration::from_secs(300);
 
-/// Abort the web server and wait for it to finish.
-///
-/// The handle is taken out of an `Option` because the same teardown path runs
-/// both during an elevation handoff and during normal shutdown; a bare
-/// `JoinHandle` would be moved by the first `await` and unusable afterwards.
-async fn abort_and_join(handle: &mut Option<tokio::task::JoinHandle<()>>) {
-    if let Some(handle) = handle.take() {
-        handle.abort();
-        let _ = handle.await;
+/// Gracefully shut down the web server (giving in-flight responses like
+/// `/api/quit` a short window to flush) before aborting remaining SSE tasks.
+async fn shutdown_server(
+    handle: &mut Option<tokio::task::JoinHandle<()>>,
+    shutdown_notify: &tokio::sync::Notify,
+) {
+    if let Some(mut handle) = handle.take() {
+        shutdown_notify.notify_waiters();
+        if tokio::time::timeout(Duration::from_millis(300), &mut handle)
+            .await
+            .is_err()
+        {
+            handle.abort();
+            let _ = handle.await;
+        }
     }
+}
+
+#[cfg(unix)]
+async fn recv_unix_signal(sig: Option<&mut tokio::signal::unix::Signal>) {
+    match sig {
+        Some(s) => {
+            s.recv().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+#[cfg(unix)]
+async fn wait_for_termination_signal() -> &'static str {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut sigint = signal(SignalKind::interrupt()).ok();
+    let mut sigterm = signal(SignalKind::terminate()).ok();
+    let mut sighup = signal(SignalKind::hangup()).ok();
+    tokio::select! {
+        _ = recv_unix_signal(sigint.as_mut()) => "SIGINT",
+        _ = recv_unix_signal(sigterm.as_mut()) => "SIGTERM",
+        _ = recv_unix_signal(sighup.as_mut()) => "SIGHUP",
+    }
+}
+
+#[cfg(windows)]
+async fn wait_for_termination_signal() -> &'static str {
+    let mut c = tokio::signal::windows::ctrl_c().ok();
+    let mut brk = tokio::signal::windows::ctrl_break().ok();
+    let mut close = tokio::signal::windows::ctrl_close().ok();
+    let mut logoff = tokio::signal::windows::ctrl_logoff().ok();
+    let mut shutdown = tokio::signal::windows::ctrl_shutdown().ok();
+    tokio::select! {
+        _ = async {
+            match c.as_mut() {
+                Some(s) => { s.recv().await; }
+                None => std::future::pending::<()>().await,
+            }
+        } => "CTRL_C",
+        _ = async {
+            match brk.as_mut() {
+                Some(s) => { s.recv().await; }
+                None => std::future::pending::<()>().await,
+            }
+        } => "CTRL_BREAK",
+        _ = async {
+            match close.as_mut() {
+                Some(s) => { s.recv().await; }
+                None => std::future::pending::<()>().await,
+            }
+        } => "CTRL_CLOSE",
+        _ = async {
+            match logoff.as_mut() {
+                Some(s) => { s.recv().await; }
+                None => std::future::pending::<()>().await,
+            }
+        } => "CTRL_LOGOFF",
+        _ = async {
+            match shutdown.as_mut() {
+                Some(s) => { s.recv().await; }
+                None => std::future::pending::<()>().await,
+            }
+        } => "CTRL_SHUTDOWN",
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+async fn wait_for_termination_signal() -> &'static str {
+    std::future::pending::<&'static str>().await
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -149,8 +224,42 @@ async fn async_main(relaunch: ElevatedRelaunchArgs) -> Result<(), Box<dyn std::e
         _instance_guard = match acquire_lock(&data_dir) {
             Ok(guard) => guard,
             Err(InstanceLockOutcome::AlreadyRunning) => {
-                log::warn!("zju-connect-gui is already running; exiting");
-                return Ok(());
+                let dir = data_dir.clone();
+                let notify_res =
+                    tokio::task::spawn_blocking(move || platform::notify_running_instance(&dir))
+                        .await;
+                if matches!(notify_res, Ok(Ok(()))) {
+                    log::info!(
+                        "zju-connect-gui is already running; opened control page in existing instance"
+                    );
+                    return Ok(());
+                }
+                log::info!(
+                    "existing instance did not respond to activation; waiting briefly for lock"
+                );
+                let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                let mut acquired = None;
+                let mut lock_unavailable = false;
+                while tokio::time::Instant::now() < wait_deadline {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    match acquire_lock(&data_dir) {
+                        Ok(guard) => {
+                            acquired = guard;
+                            break;
+                        }
+                        Err(InstanceLockOutcome::AlreadyRunning) => {}
+                        Err(InstanceLockOutcome::Unavailable(err)) => {
+                            log::warn!("single-instance lock unavailable: {err}");
+                            lock_unavailable = true;
+                            break;
+                        }
+                    }
+                }
+                if acquired.is_none() && !lock_unavailable {
+                    log::warn!("zju-connect-gui is already running; exiting");
+                    return Ok(());
+                }
+                acquired
             }
             Err(InstanceLockOutcome::Unavailable(err)) => {
                 log::warn!("single-instance lock unavailable: {err}");
@@ -158,6 +267,33 @@ async fn async_main(relaunch: ElevatedRelaunchArgs) -> Result<(), Box<dyn std::e
             }
         };
     }
+
+    // ── Second-instance activation & stale core cleanup ───────────
+    // Only the lock-owning primary instance listens for second-launch
+    // activation signals and cleans up leftover zju-connect cores.
+    let (mut activation_listener, mut activate_rx) = if _instance_guard.is_some() {
+        match platform::InstanceActivationListener::start(&data_dir) {
+            Ok((listener, rx)) => (Some(listener), Some(rx)),
+            Err(err) => {
+                log::warn!("second-instance activation listener disabled: {err}");
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
+
+    let stale_core_report = if _instance_guard.is_some() {
+        match tokio::task::spawn_blocking(platform::cleanup_stale_core_processes).await {
+            Ok(report) => Some(report),
+            Err(err) => {
+                log::warn!("stale core cleanup task panicked: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     // ── Core subsystems ───────────────────────────────────────────
     proxy::cleanup_stale_child_configs(&app_dir);
@@ -177,6 +313,27 @@ async fn async_main(relaunch: ElevatedRelaunchArgs) -> Result<(), Box<dyn std::e
     let bridge = Arc::new(WebUiBridge::new(256));
     manager.set_ui(bridge.clone());
 
+    if let Some(report) = stale_core_report {
+        if !report.killed.is_empty() {
+            let pids = report
+                .killed
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            log::info!("cleaned up stale zju-connect core process(es): {pids}");
+            bridge.emit_event(proxy::ProxyEvent::Log(format!(
+                "[startup] 检测到并清理了残留的 zju-connect 核心进程（PID: {pids}）"
+            )));
+        }
+        for (pid, reason) in report.failed {
+            log::warn!("could not clean up stale zju-connect process {pid}: {reason}");
+            bridge.emit_event(proxy::ProxyEvent::Log(format!(
+                "[startup] 发现残留的 zju-connect 核心进程（PID: {pid}），但清理失败：{reason}"
+            )));
+        }
+    }
+
     // ── Web server ───────────────────────────────────────────────
     // `data_dir` (not `app_dir`): the last-used port is per-user state, and two
     // installs of different versions must not fight over one port file.
@@ -194,6 +351,8 @@ async fn async_main(relaunch: ElevatedRelaunchArgs) -> Result<(), Box<dyn std::e
     let mut elevate_rx = server.elevate_rx;
     let elevation_in_flight = server.elevation_in_flight;
     let web_quit_rx = server.quit_rx;
+    let quit_done_tx = server.quit_done_tx;
+    let server_shutdown = server.shutdown_notify;
 
     // ── Resume pending connect (elevation flow) ──────────────────
     if relaunch.resume_pending_connect {
@@ -259,8 +418,9 @@ async fn async_main(relaunch: ElevatedRelaunchArgs) -> Result<(), Box<dyn std::e
 
     // ── Open browser ─────────────────────────────────────────────
     open_browser(port, &bootstrap);
+    let mut last_browser_open = tokio::time::Instant::now();
 
-    // ── Event loop: elevation request, quit (tray / web UI), Ctrl+C ─────────
+    // ── Event loop: elevation request, activation, quit, signals ────────────
     // A failed elevation (UAC denied / unsupported platform) keeps the app
     // running and surfaces the error via SSE; only a successful relaunch
     // exits this process.
@@ -298,26 +458,23 @@ async fn async_main(relaunch: ElevatedRelaunchArgs) -> Result<(), Box<dyn std::e
     };
     tokio::pin!(quit_fut);
 
-    #[cfg(unix)]
-    let mut sigterm =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let signal_fut = wait_for_termination_signal();
+    tokio::pin!(signal_fut);
 
     let mut relaunched = false;
     loop {
-        let ctrl_c = tokio::signal::ctrl_c();
-        tokio::pin!(ctrl_c);
-        #[cfg(unix)]
-        let term_fut = async {
-            match sigterm.as_mut() {
-                Some(sig) => {
-                    sig.recv().await;
-                }
+        let activate_fut = async {
+            match activate_rx.as_mut() {
+                Some(rx) => match rx.recv().await {
+                    Some(()) => (),
+                    None => {
+                        activate_rx = None;
+                        std::future::pending::<()>().await;
+                    }
+                },
                 None => std::future::pending::<()>().await,
             }
         };
-        #[cfg(not(unix))]
-        let term_fut = std::future::pending::<()>();
-        tokio::pin!(term_fut);
         tokio::select! {
             Some(args) = elevate_rx.recv() => {
                 log::info!("elevation requested from web UI");
@@ -342,24 +499,14 @@ async fn async_main(relaunch: ElevatedRelaunchArgs) -> Result<(), Box<dyn std::e
                 match relaunch_res {
                     Ok(()) => {
                         log::info!("elevated process launched, stopping active session before handoff");
-                        // Tear down any running non-elevated child BEFORE releasing
-                        // the single-instance lock so the elevated child does not
-                        // collide with our bound SOCKS/HTTP ports on startup.
-                        if manager.needs_cleanup() {
-                            if let Err(err) = manager.stop() {
-                                log::warn!("manager.stop before relaunch returned {err}");
-                            }
-                            for _ in 0..70 {
-                                if manager.snapshot().child_pid.is_none() {
-                                    break;
-                                }
-                                tokio::time::sleep(Duration::from_millis(100)).await;
-                            }
+                        // Tear down listener, HTTP server, proxy child/interceptor,
+                        // and tray BEFORE dropping `instance.lock` so the elevated
+                        // child never collides on ports or tray registration.
+                        if let Some(listener) = activation_listener.take() {
+                            listener.shutdown();
                         }
-                        // Stop accepting requests and release the bound port
-                        // and tray icon BEFORE dropping `instance.lock` so the
-                        // elevated child does not collide with either resource.
-                        abort_and_join(&mut server_handle).await;
+                        shutdown_server(&mut server_handle, &server_shutdown).await;
+                        manager.shutdown().await;
                         if let Some(handle) = tray_handle.take() {
                             let _ = tokio::time::timeout(
                                 Duration::from_secs(2),
@@ -367,7 +514,7 @@ async fn async_main(relaunch: ElevatedRelaunchArgs) -> Result<(), Box<dyn std::e
                             )
                             .await;
                         }
-                        drop(_instance_guard);
+                        drop(_instance_guard.take());
                         elevation_in_flight
                             .store(false, std::sync::atomic::Ordering::Release);
                         relaunched = true;
@@ -388,54 +535,43 @@ async fn async_main(relaunch: ElevatedRelaunchArgs) -> Result<(), Box<dyn std::e
                     }
                 }
             }
+            _ = activate_fut => {
+                if last_browser_open.elapsed() >= Duration::from_millis(500) {
+                    last_browser_open = tokio::time::Instant::now();
+                    log::info!("opening web UI on activation from second launch");
+                    open_browser(port, &bootstrap);
+                }
+            }
             _ = &mut quit_fut => {
-                log::info!("quit requested from tray menu");
+                log::info!("quit requested from tray menu or web UI");
                 break;
             }
-            _ = &mut ctrl_c => {
-                log::info!("received Ctrl+C, shutting down");
-                break;
-            }
-            _ = &mut term_fut => {
-                log::info!("received SIGTERM, shutting down");
+            sig = &mut signal_fut => {
+                log::info!("received {sig}, shutting down");
                 break;
             }
         }
     }
 
     if relaunched {
-        // Lock already dropped and the elevated process launched; just exit.
-        if let Some(handle) = tray_handle {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(2),
-                tokio::task::spawn_blocking(move || handle.shutdown()),
-            )
-            .await;
-        }
+        // Lock, listener, server, proxy, and tray were already torn down above.
         log::info!("goodbye (relaunch)");
         return Ok(());
     }
 
     // ── Graceful shutdown ────────────────────────────────────────
-    // Stop the HTTP server first so no mutating `/api/start` or `/api/settings`
-    // request can race with proxy teardown.
-    abort_and_join(&mut server_handle).await;
+    if let Some(listener) = activation_listener.take() {
+        listener.shutdown();
+    }
 
     log::info!("stopping proxy before exit");
-    // Not `is_running()`: a session that ended on its own already cleared that
-    // flag, but its child, its interceptor and its relay listener may still be
-    // there. Skipping `stop()` in that state leaks the VPN client past exit.
-    if manager.needs_cleanup() {
-        if let Err(err) = manager.stop() {
-            log::warn!("manager.stop returned {err}");
-        }
-        for _ in 0..70 {
-            if manager.snapshot().child_pid.is_none() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
+    manager.shutdown().await;
+
+    // Notify any pending `POST /api/quit` request that the child and
+    // per-process interceptor are now fully stopped, then shut down the server.
+    let _ = quit_done_tx.send(true);
+    shutdown_server(&mut server_handle, &server_shutdown).await;
+
     if let Some(handle) = tray_handle {
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
@@ -443,6 +579,7 @@ async fn async_main(relaunch: ElevatedRelaunchArgs) -> Result<(), Box<dyn std::e
         )
         .await;
     }
+    drop(_instance_guard.take());
     log::info!("goodbye");
     Ok(())
 }

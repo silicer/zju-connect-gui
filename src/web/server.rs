@@ -92,6 +92,12 @@ pub struct RunningServer {
     pub elevation_in_flight: Arc<std::sync::atomic::AtomicBool>,
     /// Fires when the user clicks "退出" in the web UI (`POST /api/quit`).
     pub quit_rx: tokio::sync::oneshot::Receiver<()>,
+    /// Marked `true` by the main loop after proxy teardown finishes so
+    /// `POST /api/quit` only returns `200 OK` once resources are released.
+    pub quit_done_tx: tokio::sync::watch::Sender<bool>,
+    /// Signals `axum::serve(...).with_graceful_shutdown(...)` to stop accepting
+    /// new connections and finish active responses cleanly.
+    pub shutdown_notify: Arc<tokio::sync::Notify>,
     pub handle: tokio::task::JoinHandle<()>,
 }
 
@@ -110,6 +116,8 @@ pub async fn run(
     // up a queue of UAC prompts.
     let (elevate_tx, elevate_rx) = mpsc::channel::<Vec<String>>(1);
     let (quit_tx, quit_rx) = tokio::sync::oneshot::channel();
+    let (quit_done_tx, quit_done_rx) = tokio::sync::watch::channel(false);
+    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
     let elevation_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let bootstrap = BootstrapIssuer::default();
 
@@ -123,14 +131,21 @@ pub async fn run(
         elevation_in_flight: elevation_in_flight.clone(),
         bootstrap: bootstrap.clone(),
         quit_tx: Arc::new(Mutex::new(Some(quit_tx))),
+        quit_done_rx,
         dialog_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
 
     let router = build_router(state.clone());
     log::info!("web UI listening on http://127.0.0.1:{port}");
 
+    let shutdown_for_serve = shutdown_notify.clone();
     let handle = tokio::spawn(async move {
-        if let Err(err) = axum::serve(listener, router).await {
+        if let Err(err) = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                shutdown_for_serve.notified().await;
+            })
+            .await
+        {
             log::error!("web server exited: {err}");
         }
     });
@@ -142,6 +157,8 @@ pub async fn run(
         elevate_rx,
         elevation_in_flight,
         quit_rx,
+        quit_done_tx,
+        shutdown_notify,
         handle,
     })
 }

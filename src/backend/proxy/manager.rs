@@ -157,6 +157,7 @@ pub struct ProxyManagerConfig {
     pub eip_auto_open_delay: fn() -> Duration,
     pub binary_path: Option<PathBuf>,
     pub eip_opener: EipOpener,
+    pub stop_grace_period: Duration,
 }
 
 impl Default for ProxyManagerConfig {
@@ -168,6 +169,7 @@ impl Default for ProxyManagerConfig {
             eip_auto_open_delay: default_eip_auto_open_delay,
             binary_path: None,
             eip_opener: Arc::new(default_eip_opener),
+            stop_grace_period: STOP_GRACE_PERIOD,
         }
     }
 }
@@ -274,6 +276,14 @@ struct State {
     /// value is surfaced through `/api/status` and cleared when a start succeeds or
     /// the session ends.
     process_proxy_error: Option<String>,
+    /// Set once [`ProxyManager::shutdown`] begins so new starts and in-flight
+    /// spawns cannot outlive shutdown.
+    shutting_down: bool,
+    /// Number of [`ProxyManager::spawn_child`] calls currently in progress.
+    spawning_count: usize,
+    /// Active [`supervise_child`] task handle so shutdown can await full child
+    /// and interceptor teardown instead of polling `child_pid`.
+    supervisor_handle: Option<JoinHandle<()>>,
 }
 
 impl State {
@@ -303,6 +313,9 @@ impl State {
             process_proxy: None,
             process_proxy_handle: None,
             process_proxy_error: None,
+            shutting_down: false,
+            spawning_count: 0,
+            supervisor_handle: None,
         }
     }
 
@@ -374,6 +387,7 @@ struct Inner {
     state: Mutex<State>,
     config: ProxyManagerConfig,
     runtime: Handle,
+    spawn_done_notify: tokio::sync::Notify,
 }
 
 impl Inner {
@@ -460,6 +474,7 @@ impl ProxyManager {
                 state: Mutex::new(State::new()),
                 config,
                 runtime,
+                spawn_done_notify: tokio::sync::Notify::new(),
             }),
         }
     }
@@ -486,6 +501,11 @@ impl ProxyManager {
         let state = self.inner.state.lock().expect("state mutex poisoned");
         state.session_active
             || state.child_pid.is_some()
+            || state.spawning_count > 0
+            || state
+                .supervisor_handle
+                .as_ref()
+                .is_some_and(|h| !h.is_finished())
             || state.process_proxy.is_some()
             || state.process_proxy_handle.is_some()
     }
@@ -546,6 +566,9 @@ impl ProxyManager {
         // down outside the lock.
         let (expected_gen, leftover) = {
             let mut state = self.inner.state.lock().expect("state mutex poisoned");
+            if state.shutting_down {
+                return Err(StartError::SessionStopped);
+            }
             if state.child_pid.is_some() {
                 return Err(StartError::AlreadyRunning);
             }
@@ -579,7 +602,7 @@ impl ProxyManager {
             if state.child_pid.is_some() {
                 return Err(StartError::AlreadyRunning);
             }
-            if state.retry_generation != expected_gen {
+            if state.shutting_down || state.retry_generation != expected_gen {
                 return Err(StartError::SessionStopped);
             }
             state.captcha_path = captcha_path.clone();
@@ -655,6 +678,30 @@ impl ProxyManager {
         captcha_path: PathBuf,
         generation: u64,
     ) -> Result<(), StartError> {
+        struct SpawnInFlightGuard {
+            inner: Arc<Inner>,
+        }
+        impl Drop for SpawnInFlightGuard {
+            fn drop(&mut self) {
+                {
+                    let mut state = self.inner.state.lock().expect("state mutex poisoned");
+                    state.spawning_count = state.spawning_count.saturating_sub(1);
+                }
+                self.inner.spawn_done_notify.notify_waiters();
+            }
+        }
+
+        {
+            let mut state = self.inner.state.lock().expect("state mutex poisoned");
+            if state.shutting_down {
+                return Err(StartError::SessionStopped);
+            }
+            state.spawning_count += 1;
+        }
+        let _spawn_guard = SpawnInFlightGuard {
+            inner: self.inner.clone(),
+        };
+
         let bin_path = self
             .inner
             .config
@@ -697,6 +744,7 @@ impl ProxyManager {
             StartError::Spawn(err)
         })?;
         let pid = child.id();
+        let job_guard = crate::backend::platform::attach_child_to_job(&child);
 
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -709,13 +757,26 @@ impl ProxyManager {
             let mut state = self.inner.state.lock().expect("state mutex poisoned");
             // Guard against the stop()/retry/start races: a session that ended
             // (stop), was taken over by a newer generation (a concurrent
-            // start() or retry that bumped retry_generation), or already owns a
-            // child (concurrent start() that registered first) must not leave
-            // this child running — it would hold the SOCKS port outside any
-            // supervised session. First-registration wins: the loser kills its
-            // child here and reports SessionStopped.
+            // start() or retry that bumped retry_generation), already owns a
+            // child (concurrent start() that registered first), or is shutting
+            // down must not leave this child running — it would hold the SOCKS
+            // port outside any supervised session. First-registration wins: the
+            // loser kills its child here and reports SessionStopped.
             if spawn_guard_violated(&state, generation) {
+                drop(state);
                 let _ = child.start_kill();
+                if let Some(ref guard) = job_guard {
+                    crate::backend::platform::terminate_child_job(guard);
+                }
+                if let Some(pid) = pid {
+                    crate::backend::platform::force_kill_child_tree(pid);
+                }
+                if let Some(guard) = job_guard {
+                    guard.close();
+                }
+                self.inner.runtime.spawn(async move {
+                    let _ = child.wait().await;
+                });
                 remove_child_config(&child_config_path);
                 return Err(StartError::SessionStopped);
             }
@@ -725,24 +786,28 @@ impl ProxyManager {
             sync_vpn_pid(&state);
             state.stdin_tx = Some(stdin_tx);
             state.stop_tx = Some(stop_tx);
+
+            let inner = self.inner.clone();
+            let captcha_for_supervise = captcha_path.clone();
+            let stop_grace_period = self.inner.config.stop_grace_period;
+            let handle = self.inner.runtime.spawn(supervise_child(
+                inner,
+                child,
+                job_guard,
+                stdout,
+                stderr,
+                child_stdin,
+                stdin_rx,
+                stop_rx,
+                captcha_for_supervise,
+                child_config_path,
+                generation,
+                stop_grace_period,
+            ));
+            state.supervisor_handle = Some(handle);
         }
 
         self.inner.emit_state(ProxyState::Running, None);
-
-        let inner = self.inner.clone();
-        let captcha_for_supervise = captcha_path.clone();
-        self.inner.runtime.spawn(supervise_child(
-            inner,
-            child,
-            stdout,
-            stderr,
-            child_stdin,
-            stdin_rx,
-            stop_rx,
-            captcha_for_supervise,
-            child_config_path,
-            generation,
-        ));
 
         Ok(())
     }
@@ -809,6 +874,88 @@ impl ProxyManager {
             let _ = tx.send(());
         }
         Ok(())
+    }
+
+    /// Shut down the proxy manager completely before process exit or elevation
+    /// handoff: blocks new starts, waits for any in-flight spawn to resolve,
+    /// awaits the active `supervise_child` task (including grace period,
+    /// force-kill fallback, and per-process proxy teardown), and kills any
+    /// remaining child PID as a final backstop.
+    pub async fn shutdown(&self) {
+        let grace = self.inner.config.stop_grace_period;
+        {
+            let mut state = self.inner.state.lock().expect("state mutex poisoned");
+            state.shutting_down = true;
+        }
+        if let Err(err) = self.stop() {
+            log::warn!("manager.stop during shutdown returned {err}");
+        }
+
+        let spawn_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let notified = self.inner.spawn_done_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let remaining = {
+                let state = self.inner.state.lock().expect("state mutex poisoned");
+                state.spawning_count
+            };
+            if remaining == 0 {
+                break;
+            }
+            let _ = self.stop();
+            if tokio::time::timeout_at(spawn_deadline, notified)
+                .await
+                .is_err()
+            {
+                log::warn!("timed out waiting for {remaining} in-flight spawn(s) during shutdown");
+                break;
+            }
+        }
+
+        let supervisor_handle = {
+            let mut state = self.inner.state.lock().expect("state mutex poisoned");
+            state.supervisor_handle.take()
+        };
+        if let Some(mut handle) = supervisor_handle {
+            // Re-issue stop in case a spawn finished registering right after
+            // our initial stop() call.
+            let _ = self.stop();
+            let wait_budget = grace.saturating_add(Duration::from_secs(5));
+            if tokio::time::timeout(wait_budget, &mut handle)
+                .await
+                .is_err()
+            {
+                log::error!("supervisor task did not finish within {wait_budget:?}; aborting");
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+
+        let leftover_pid = {
+            let mut state = self.inner.state.lock().expect("state mutex poisoned");
+            let pid = state.child_pid.take();
+            sync_vpn_pid(&state);
+            state.stdin_tx = None;
+            state.stop_tx = None;
+            pid
+        };
+        if let Some(pid) = leftover_pid {
+            log::warn!("force-killing leftover zju-connect child pid {pid} during shutdown");
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::backend::platform::force_kill_pid(pid);
+            })
+            .await;
+        }
+
+        let (leftover_proxy, leftover_proxy_handle) = {
+            let mut state = self.inner.state.lock().expect("state mutex poisoned");
+            (
+                state.process_proxy.take(),
+                state.process_proxy_handle.take(),
+            )
+        };
+        stop_process_proxy(leftover_proxy, leftover_proxy_handle);
     }
 
     /// Submit a line to the child's stdin. `kind` ("sms" / "callback" /
@@ -956,12 +1103,17 @@ fn configure_child_process(command: &mut tokio::process::Command) {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn configure_child_process(_command: &mut tokio::process::Command) {}
+fn configure_child_process(command: &mut tokio::process::Command) {
+    // Isolate zju-connect in its own process group so shutdown signals and
+    // SIGKILL cover any helper subprocesses it spawns without affecting us.
+    command.process_group(0);
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn supervise_child(
     inner: Arc<Inner>,
     mut child: Child,
+    job_guard: Option<crate::backend::platform::ChildProcessGuard>,
     stdout: tokio::process::ChildStdout,
     stderr: tokio::process::ChildStderr,
     mut child_stdin: ChildStdin,
@@ -970,7 +1122,10 @@ async fn supervise_child(
     captcha_path: PathBuf,
     child_config_path: PathBuf,
     generation: u64,
+    stop_grace_period: Duration,
 ) {
+    let child_pid = child.id();
+
     // Stdout / stderr readers
     let stdout_inner = inner.clone();
     let mut stdout_task: JoinHandle<std::io::Result<()>> = tokio::spawn(async move {
@@ -1015,38 +1170,61 @@ async fn supervise_child(
     });
 
     // Wait for child exit or graceful stop request.
+    const FORCE_KILL_WAIT: Duration = Duration::from_secs(3);
     let exit_status = tokio::select! {
         result = child.wait() => result,
         _ = stop_rx => {
             // Try to deliver an OS-appropriate graceful-stop signal (SIGINT on unix,
             // CTRL_BREAK on windows). If that fails, or if the child doesn't exit
-            // within STOP_GRACE_PERIOD, fall back to start_kill (SIGKILL / TerminateProcess).
+            // within stop_grace_period, fall back to start_kill + job/process-tree kill.
             if let Err(err) = crate::backend::platform::signal_child_to_quit(&child) {
                 log::warn!("graceful signal failed: {err}; falling back to kill");
                 let _ = child.start_kill();
+                if let Some(ref guard) = job_guard {
+                    crate::backend::platform::terminate_child_job(guard);
+                }
+                if let Some(pid) = child_pid {
+                    crate::backend::platform::force_kill_child_tree(pid);
+                }
             }
-            match tokio::time::timeout(STOP_GRACE_PERIOD, child.wait()).await {
+            match tokio::time::timeout(stop_grace_period, child.wait()).await {
                 Ok(res) => res,
                 Err(_) => {
+                    log::warn!("child did not exit within {stop_grace_period:?}; force killing");
                     let _ = child.start_kill();
-                    child.wait().await
+                    if let Some(ref guard) = job_guard {
+                        crate::backend::platform::terminate_child_job(guard);
+                    }
+                    if let Some(pid) = child_pid {
+                        crate::backend::platform::force_kill_child_tree(pid);
+                    }
+                    match tokio::time::timeout(FORCE_KILL_WAIT, child.wait()).await {
+                        Ok(res) => res,
+                        Err(_) => Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "timed out waiting for child exit after force kill",
+                        )),
+                    }
                 }
             }
         }
     };
 
+    // Drop the Job Object handle right after wait() finishes so any surviving
+    // grandchildren holding stdout/stderr pipes are terminated before pipe drain.
+    if let Some(guard) = job_guard {
+        guard.close();
+    }
+
     captcha_task.abort();
     stdin_task.abort();
-    if tokio::time::timeout(Duration::from_secs(1), &mut stdout_task)
-        .await
-        .is_err()
+    if tokio::time::timeout(Duration::from_millis(500), async {
+        let _ = tokio::join!(&mut stdout_task, &mut stderr_task);
+    })
+    .await
+    .is_err()
     {
         stdout_task.abort();
-    }
-    if tokio::time::timeout(Duration::from_secs(1), &mut stderr_task)
-        .await
-        .is_err()
-    {
         stderr_task.abort();
     }
 
@@ -1304,7 +1482,10 @@ fn cleanup_failed_start_should_skip(state: &State, generation: u64) -> bool {
 }
 
 fn spawn_guard_violated(state: &State, generation: u64) -> bool {
-    !state.session_active || generation != state.retry_generation || state.child_pid.is_some()
+    state.shutting_down
+        || !state.session_active
+        || generation != state.retry_generation
+        || state.child_pid.is_some()
 }
 
 /// True when a finished proxy start must throw its proxy away: the session it was

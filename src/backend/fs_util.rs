@@ -407,7 +407,7 @@ fn restrict_permissions(
 }
 
 #[cfg(windows)]
-fn read_token_user_sid(
+pub(crate) fn read_token_user_sid(
     token: windows::Win32::Foundation::HANDLE,
 ) -> windows::core::Result<Vec<u8>> {
     use windows::Win32::Security::{GetTokenInformation, TokenUser};
@@ -435,7 +435,7 @@ fn read_token_user_sid(
 }
 
 #[cfg(windows)]
-fn shell_user_sid_buffer() -> Option<Vec<u8>> {
+pub(crate) fn shell_user_sid_buffer() -> Option<Vec<u8>> {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Security::TOKEN_QUERY;
     use windows::Win32::System::Threading::{

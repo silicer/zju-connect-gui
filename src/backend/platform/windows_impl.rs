@@ -1,4 +1,5 @@
 use std::ffi::OsStr;
+use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -6,24 +7,46 @@ use std::time::Duration;
 use tokio::process::Child;
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_CANCELLED,
-    ERROR_INVALID_PARAMETER, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+    ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
+    HANDLE, HLOCAL, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows::Win32::Security::Authorization::{
+    SetEntriesInAclW, EXPLICIT_ACCESS_W, NO_MULTIPLE_TRUSTEE, SET_ACCESS, TRUSTEE_IS_SID,
+    TRUSTEE_IS_USER, TRUSTEE_W,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, TokenElevation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID,
-    TOKEN_ASSIGN_PRIMARY, TOKEN_ELEVATION, TOKEN_QUERY,
+    EqualSid, GetTokenInformation, InitializeSecurityDescriptor, SetSecurityDescriptorDacl,
+    TokenElevation, ACL, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    SECURITY_DESCRIPTOR, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY,
+    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::System::Console::{
     AllocConsole, GenerateConsoleCtrlEvent, GetConsoleWindow, CTRL_BREAK_EVENT,
 };
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForSingleObject,
-    PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE,
+    CreateEventW, CreateMutexW, GetCurrentProcess, OpenEventW, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, SetEvent, TerminateProcess, WaitForMultipleObjects,
+    WaitForSingleObject, EVENT_ALL_ACCESS, EVENT_MODIFY_STATE, INFINITE, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOW};
 
-use super::{ElevationError, SingleInstanceError, WaitError};
+use super::{
+    is_stale_core_exe_windows, ElevationError, SingleInstanceError, StaleCoreCleanupReport,
+    WaitError,
+};
 
 /// Allocate (and hide) a console at startup so we can later use
 /// `GenerateConsoleCtrlEvent` to deliver CTRL_BREAK to the spawned zju-connect
@@ -155,8 +178,92 @@ pub fn signal_child_to_quit(child: &Child) -> std::io::Result<()> {
     let Some(pid) = child.id() else {
         return Ok(());
     };
+    if pid == 0 {
+        return Ok(());
+    }
     let result = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) };
     result.map_err(|err| std::io::Error::other(format!("GenerateConsoleCtrlEvent: {err}")))
+}
+
+/// RAII guard for a Windows Job Object configured with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Closing the handle (including on crash
+/// or Task Manager termination) kills the assigned `zju-connect.exe` process tree.
+pub struct ChildProcessGuard {
+    handle: HANDLE,
+}
+
+impl ChildProcessGuard {
+    pub fn close(self) {}
+}
+
+unsafe impl Send for ChildProcessGuard {}
+unsafe impl Sync for ChildProcessGuard {}
+
+impl Drop for ChildProcessGuard {
+    fn drop(&mut self) {
+        if !self.handle.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+            self.handle = HANDLE::default();
+        }
+    }
+}
+
+pub fn attach_child_to_job(child: &Child) -> Option<ChildProcessGuard> {
+    let raw = child.raw_handle()?;
+    unsafe {
+        let job = match CreateJobObjectW(None, PCWSTR::null()) {
+            Ok(h) => h,
+            Err(err) => {
+                log::warn!("CreateJobObjectW failed: {err}");
+                return None;
+            }
+        };
+        let guard = ChildProcessGuard { handle: job };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if let Err(err) = SetInformationJobObject(
+            guard.handle,
+            JobObjectExtendedLimitInformation,
+            (&raw const info).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ) {
+            log::warn!("SetInformationJobObject failed: {err}");
+            return None;
+        }
+        if let Err(err) = AssignProcessToJobObject(guard.handle, HANDLE(raw)) {
+            log::warn!("AssignProcessToJobObject failed: {err}");
+            return None;
+        }
+        Some(guard)
+    }
+}
+
+pub fn terminate_child_job(guard: &ChildProcessGuard) {
+    if !guard.handle.0.is_null() {
+        unsafe {
+            let _ = TerminateJobObject(guard.handle, 1);
+        }
+    }
+}
+
+pub fn force_kill_child_tree(pid: u32) {
+    force_kill_pid(pid);
+}
+
+pub fn force_kill_pid(pid: u32) {
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) else {
+            return;
+        };
+        let _ = TerminateProcess(handle, 1);
+        let _ = WaitForSingleObject(handle, 2000);
+        let _ = CloseHandle(handle);
+    }
 }
 
 /// Reproduces Go's `syscall.EscapeArg` argv-quoting algorithm. Empty strings become
@@ -256,7 +363,7 @@ fn spawn_unelevated_inner(
     };
     use windows::Win32::System::Threading::{
         CreateProcessWithTokenW, GetCurrentProcessId, GetExitCodeProcess, CREATE_NO_WINDOW,
-        CREATE_UNICODE_ENVIRONMENT, INFINITE, LOGON_WITH_PROFILE, PROCESS_CREATION_FLAGS,
+        CREATE_UNICODE_ENVIRONMENT, LOGON_WITH_PROFILE, PROCESS_CREATION_FLAGS,
         PROCESS_INFORMATION, STARTUPINFOW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
@@ -417,6 +524,372 @@ pub fn acquire_single_instance(
         }
         Ok(SingleInstanceGuard { handle })
     }
+}
+
+const ACTIVATE_EVENT_NAME: &str = "Local\\zju-connect-gui-activate-event";
+
+/// Listens for activation notifications from a second instance of
+/// `zju-connect-gui` so double-clicking while already running opens the web UI.
+pub struct InstanceActivationListener {
+    activate_event: HANDLE,
+    stop_event: HANDLE,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+unsafe impl Send for InstanceActivationListener {}
+unsafe impl Sync for InstanceActivationListener {}
+
+impl InstanceActivationListener {
+    pub fn start(_data_dir: &Path) -> io::Result<(Self, tokio::sync::mpsc::Receiver<()>)> {
+        let name = HSTRING::from(ACTIVATE_EVENT_NAME);
+        let (activate_event, stop_event) = unsafe {
+            let activate = create_activation_event(&name)?;
+            let stop = match CreateEventW(None, true, false, PCWSTR::null()) {
+                Ok(h) => h,
+                Err(err) => {
+                    let _ = CloseHandle(activate);
+                    return Err(io::Error::other(format!("CreateEventW(stop): {err}")));
+                }
+            };
+            (activate, stop)
+        };
+
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let stop_raw = stop_event.0 as usize;
+        let activate_raw = activate_event.0 as usize;
+        let thread = std::thread::Builder::new()
+            .name("zju-connect-activate".into())
+            .spawn(move || {
+                let handles = [
+                    HANDLE(stop_raw as *mut core::ffi::c_void),
+                    HANDLE(activate_raw as *mut core::ffi::c_void),
+                ];
+                let wait_activate = WAIT_OBJECT_0.0 + 1;
+                loop {
+                    let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                    if wait.0 == WAIT_OBJECT_0.0 {
+                        break;
+                    }
+                    if wait.0 == wait_activate {
+                        let _ = tx.try_send(());
+                    } else {
+                        log::warn!("activation WaitForMultipleObjects returned {:?}", wait);
+                        break;
+                    }
+                }
+            })
+            .inspect_err(|_| unsafe {
+                let _ = CloseHandle(activate_event);
+                let _ = CloseHandle(stop_event);
+            })?;
+
+        Ok((
+            Self {
+                activate_event,
+                stop_event,
+                thread: Some(thread),
+            },
+            rx,
+        ))
+    }
+
+    pub fn shutdown(mut self) {
+        self.stop_and_join();
+    }
+
+    fn stop_and_join(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            if !self.stop_event.0.is_null() {
+                unsafe {
+                    let _ = SetEvent(self.stop_event);
+                }
+            }
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for InstanceActivationListener {
+    fn drop(&mut self) {
+        self.stop_and_join();
+        unsafe {
+            if !self.activate_event.0.is_null() {
+                let _ = CloseHandle(self.activate_event);
+                self.activate_event = HANDLE::default();
+            }
+            if !self.stop_event.0.is_null() {
+                let _ = CloseHandle(self.stop_event);
+                self.stop_event = HANDLE::default();
+            }
+        }
+    }
+}
+
+unsafe fn create_activation_event(name: &HSTRING) -> io::Result<HANDLE> {
+    match build_activation_event_acl() {
+        Ok(mut acl_guard) => {
+            let mut sd = SECURITY_DESCRIPTOR::default();
+            let psd = PSECURITY_DESCRIPTOR((&raw mut sd).cast());
+            if let Err(err) = InitializeSecurityDescriptor(psd, 1) {
+                log::warn!("InitializeSecurityDescriptor failed: {err}; using default event ACL");
+                return CreateEventW(None, false, false, name)
+                    .map_err(|e| io::Error::other(format!("CreateEventW: {e}")));
+            }
+            if let Err(err) = SetSecurityDescriptorDacl(psd, true, Some(acl_guard.acl), false) {
+                log::warn!("SetSecurityDescriptorDacl failed: {err}; using default event ACL");
+                return CreateEventW(None, false, false, name)
+                    .map_err(|e| io::Error::other(format!("CreateEventW: {e}")));
+            }
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: psd.0,
+                bInheritHandle: false.into(),
+            };
+            let res = CreateEventW(Some(&raw const sa), false, false, name)
+                .map_err(|e| io::Error::other(format!("CreateEventW: {e}")));
+            // Keep `acl_guard` alive until after `CreateEventW` completes.
+            acl_guard.free();
+            res
+        }
+        Err(err) => {
+            log::warn!("could not build activation event DACL ({err}); using default event ACL");
+            CreateEventW(None, false, false, name)
+                .map_err(|e| io::Error::other(format!("CreateEventW: {e}")))
+        }
+    }
+}
+
+struct AclGuard {
+    acl: *mut ACL,
+}
+
+impl AclGuard {
+    fn free(&mut self) {
+        if !self.acl.is_null() {
+            let freed = unsafe { LocalFree(HLOCAL(self.acl.cast())) };
+            debug_assert!(freed.0.is_null(), "LocalFree failed");
+            self.acl = std::ptr::null_mut();
+        }
+    }
+}
+
+impl Drop for AclGuard {
+    fn drop(&mut self) {
+        self.free();
+    }
+}
+
+fn explicit_event_access(sid: PSID, permissions: u32) -> EXPLICIT_ACCESS_W {
+    use windows::core::PWSTR;
+    EXPLICIT_ACCESS_W {
+        grfAccessPermissions: permissions,
+        grfAccessMode: SET_ACCESS,
+        grfInheritance: NO_INHERITANCE,
+        Trustee: TRUSTEE_W {
+            pMultipleTrustee: std::ptr::null_mut(),
+            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_USER,
+            ptstrName: PWSTR(sid.0.cast()),
+        },
+    }
+}
+
+unsafe fn build_activation_event_acl() -> windows::core::Result<AclGuard> {
+    let mut token = HANDLE::default();
+    OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
+    let sid_buffer = crate::backend::fs_util::read_token_user_sid(token);
+    let _ = CloseHandle(token);
+    let sid_buffer = sid_buffer?;
+    let token_user: TOKEN_USER = std::ptr::read_unaligned(sid_buffer.as_ptr().cast());
+
+    let mut entries = vec![explicit_event_access(
+        token_user.User.Sid,
+        EVENT_ALL_ACCESS.0,
+    )];
+    let shell_buffer = crate::backend::fs_util::shell_user_sid_buffer();
+    if let Some(ref buf) = shell_buffer {
+        let shell_user: TOKEN_USER = std::ptr::read_unaligned(buf.as_ptr().cast());
+        let same_sid = EqualSid(token_user.User.Sid, shell_user.User.Sid).is_ok();
+        if !same_sid {
+            entries.push(explicit_event_access(
+                shell_user.User.Sid,
+                EVENT_MODIFY_STATE.0,
+            ));
+        }
+    }
+    // Keep `sid_buffer` and `shell_buffer` alive until after `SetEntriesInAclW` reads them.
+    let mut new_acl: *mut ACL = std::ptr::null_mut();
+    let status = SetEntriesInAclW(Some(&entries), None, &mut new_acl);
+    if status != windows::Win32::Foundation::ERROR_SUCCESS {
+        return Err(windows::core::Error::from(status));
+    }
+    Ok(AclGuard { acl: new_acl })
+}
+
+pub fn notify_running_instance(_data_dir: &Path) -> io::Result<()> {
+    let name = HSTRING::from(ACTIVATE_EVENT_NAME);
+    let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+    loop {
+        match unsafe { OpenEventW(EVENT_MODIFY_STATE, false, &name) } {
+            Ok(handle) => {
+                let res = unsafe { SetEvent(handle) };
+                let _ = unsafe { CloseHandle(handle) };
+                return res.map_err(|err| io::Error::other(format!("SetEvent: {err}")));
+            }
+            Err(err) if err.code() == ERROR_FILE_NOT_FOUND.to_hresult() => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("OpenEventW timed out: {err}"),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(err) => {
+                return Err(io::Error::other(format!("OpenEventW: {err}")));
+            }
+        }
+    }
+}
+
+struct HandleGuard(HANDLE);
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.0 .0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = HANDLE::default();
+        }
+    }
+}
+
+fn query_process_image_path(handle: HANDLE) -> Option<String> {
+    const MAX_LEN: usize = 32_768;
+    let mut buffer = vec![0u16; 512];
+    loop {
+        let mut length = buffer.len() as u32;
+        let result = unsafe {
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_FORMAT(0),
+                windows::core::PWSTR(buffer.as_mut_ptr()),
+                &mut length,
+            )
+        };
+        if result.is_ok() {
+            if length == 0 {
+                return None;
+            }
+            let raw = String::from_utf16_lossy(&buffer[..length as usize]);
+            return (!raw.is_empty()).then_some(raw);
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_INSUFFICIENT_BUFFER && buffer.len() < MAX_LEN {
+            buffer.resize((buffer.len() * 2).min(MAX_LEN), 0);
+            continue;
+        }
+        return None;
+    }
+}
+
+/// Find and terminate any lingering `zju-connect.exe` processes in the current
+/// logon session left behind by an abrupt crash or forced termination.
+pub fn cleanup_stale_core_processes() -> StaleCoreCleanupReport {
+    let mut report = StaleCoreCleanupReport::default();
+    let own_pid = std::process::id();
+    let mut own_session = 0u32;
+    let have_own_session = unsafe { ProcessIdToSessionId(own_pid, &mut own_session) }.is_ok();
+
+    let snapshot = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
+        Ok(h) => HandleGuard(h),
+        Err(err) => {
+            log::warn!("CreateToolhelp32Snapshot failed during stale core cleanup: {err}");
+            return report;
+        }
+    };
+
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    if unsafe { Process32FirstW(snapshot.0, &mut entry) }.is_err() {
+        return report;
+    }
+
+    loop {
+        let pid = entry.th32ProcessID;
+        let nul_pos = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let exe_name = String::from_utf16_lossy(&entry.szExeFile[..nul_pos]);
+
+        if pid != 0 && pid != own_pid && is_stale_core_exe_windows(&exe_name) {
+            let mut same_session = true;
+            if have_own_session {
+                let mut proc_session = 0u32;
+                if unsafe { ProcessIdToSessionId(pid, &mut proc_session) }.is_ok()
+                    && proc_session != own_session
+                {
+                    same_session = false;
+                }
+            }
+            if same_session {
+                match unsafe {
+                    OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                        false,
+                        pid,
+                    )
+                } {
+                    Ok(raw_handle) => {
+                        let proc_guard = HandleGuard(raw_handle);
+                        let verified = query_process_image_path(proc_guard.0)
+                            .is_some_and(|path| is_stale_core_exe_windows(&path));
+                        if verified {
+                            if let Err(err) = unsafe { TerminateProcess(proc_guard.0, 1) } {
+                                report
+                                    .failed
+                                    .push((pid, format!("TerminateProcess 失败: {err}")));
+                            } else {
+                                let wait = unsafe { WaitForSingleObject(proc_guard.0, 3000) };
+                                if wait == WAIT_OBJECT_0 {
+                                    report.killed.push(pid);
+                                } else {
+                                    report
+                                        .failed
+                                        .push((pid, "等待残留进程退出超时".to_string()));
+                                }
+                            }
+                        }
+                    }
+                    Err(err) if err.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+                        report
+                            .failed
+                            .push((pid, "权限不足（可能为管理员权限残留进程）".to_string()));
+                    }
+                    Err(err) if err.code() == ERROR_INVALID_PARAMETER.to_hresult() => {
+                        // Already exited.
+                    }
+                    Err(err) => {
+                        report
+                            .failed
+                            .push((pid, format!("OpenProcess 失败: {err}")));
+                    }
+                }
+            }
+        }
+
+        if unsafe { Process32NextW(snapshot.0, &mut entry) }.is_err() {
+            break;
+        }
+    }
+
+    report
 }
 
 fn to_wide_os(s: &OsStr) -> Vec<u16> {

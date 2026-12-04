@@ -184,3 +184,99 @@ fn lifecycle_with_mock_binary_streams_logs_and_stops_cleanly() {
 
     assert!(!manager.is_running());
 }
+
+#[test]
+fn shutdown_kills_sigint_ignoring_child_and_rejects_new_starts() {
+    let rt = Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let tmp = TempDir::new().unwrap();
+    let app_dir = tmp.path().to_path_buf();
+    let subpid_file = app_dir.join("sub.pid");
+
+    // Mock binary: ignores SIGINT, spawns a background `sleep` sharing the
+    // process group and stdout, and loops forever unless force-killed.
+    let body = format!(
+        "#!/bin/sh\ntrap '' INT\nsleep 30 &\necho \"$!\" > {}\necho 'VPN client started'\nwhile true; do sleep 1; done\n",
+        subpid_file.display()
+    );
+    let bin = write_mock_binary(&app_dir, &body);
+
+    let bridge = Arc::new(CapturingBridge::default());
+    let cfg = ProxyManagerConfig {
+        binary_path: Some(bin),
+        stop_grace_period: Duration::from_millis(200),
+        ..ProxyManagerConfig::default()
+    };
+    let manager = ProxyManager::with_config(app_dir, rt.handle().clone(), cfg);
+    manager.set_ui(bridge.clone());
+
+    manager.start(base_options()).unwrap();
+
+    let sub_pid: u32 = rt.block_on(async {
+        for _ in 0..50 {
+            let started = bridge
+                .snapshot()
+                .into_iter()
+                .any(|e| matches!(e, ProxyEvent::Log(line) if line.contains("VPN client started")));
+            if started {
+                if let Ok(text) = std::fs::read_to_string(&subpid_file) {
+                    if let Ok(pid) = text.trim().parse::<u32>() {
+                        return pid;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!(
+            "child did not reach started state; events={:?}",
+            bridge.snapshot()
+        );
+    });
+
+    let parent_pid = manager.snapshot().child_pid.expect("child_pid recorded");
+
+    let start_ts = std::time::Instant::now();
+    rt.block_on(manager.shutdown());
+    assert!(
+        start_ts.elapsed() < Duration::from_secs(3),
+        "shutdown took too long: {:?}",
+        start_ts.elapsed()
+    );
+
+    let snap = manager.snapshot();
+    assert!(snap.child_pid.is_none());
+    assert!(!manager.is_running());
+    assert!(!manager.needs_cleanup());
+
+    // Wait briefly for both parent and subprocess to disappear (or turn zombie
+    // if container PID 1 does not reap orphans).
+    let is_gone = |pid: u32| -> bool {
+        if zju_connect_gui::backend::platform::wait_for_process_exit(pid, Duration::from_millis(50))
+            .is_ok()
+        {
+            return true;
+        }
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .map(|s| {
+                s.lines().any(|l| {
+                    l.strip_prefix("State:")
+                        .is_some_and(|v| v.trim_start().starts_with(['Z', 'X']))
+                })
+            })
+            .unwrap_or(true)
+    };
+    assert!(
+        (0..20).any(|_| {
+            if is_gone(parent_pid) && is_gone(sub_pid) {
+                true
+            } else {
+                std::thread::sleep(Duration::from_millis(50));
+                false
+            }
+        }),
+        "expected parent ({parent_pid}) and subprocess ({sub_pid}) to be terminated"
+    );
+
+    let err = manager.start(base_options()).unwrap_err();
+    assert!(matches!(err, StartError::SessionStopped), "got {err:?}");
+}

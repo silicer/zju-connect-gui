@@ -34,6 +34,8 @@ pub struct AppState {
     /// Signals the main loop to perform graceful shutdown (for platforms/states
     /// without a system tray, such as macOS and elevated Linux).
     pub quit_tx: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    /// Becomes `true` once graceful proxy teardown has completed.
+    pub quit_done_rx: tokio::sync::watch::Receiver<bool>,
     /// Serializes the native file-picker dialog: only one dialog may be open
     /// at a time (a second concurrent request is rejected with 409).
     pub dialog_lock: Arc<tokio::sync::Mutex<()>>,
@@ -140,13 +142,22 @@ pub async fn start_proxy(
 }
 
 pub async fn quit_app(State(state): State<AppState>) -> impl IntoResponse {
+    let mut alive = true;
     if let Some(tx) = state
         .quit_tx
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take()
     {
-        let _ = tx.send(());
+        alive = tx.send(()).is_ok();
+    }
+    if alive {
+        let mut rx = state.quit_done_rx.clone();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            rx.wait_for(|&done| done),
+        )
+        .await;
     }
     StatusCode::OK.into_response()
 }
