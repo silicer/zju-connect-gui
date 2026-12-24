@@ -13,6 +13,11 @@ pub const DEFAULT_AUTH_TYPE: &str = "auth/psw";
 pub const DEFAULT_LOGIN_DOMAIN: &str = "AD";
 pub const DEFAULT_CLIENT_DATA_FILE: &str = "client_data.json";
 pub const DEFAULT_EIP_AUTO_OPEN: bool = true;
+pub const DEFAULT_CLOSE_TO_TRAY: bool = true;
+
+fn default_close_to_tray() -> bool {
+    DEFAULT_CLOSE_TO_TRAY
+}
 
 /// aTrust client identity to present to the gateway (`-login-mode`).
 ///
@@ -68,6 +73,10 @@ pub struct LaunchOptions {
     /// automatic retry) never reopens the portal; that is what the
     /// "打开 EIP" button is for.
     pub eip_auto_open: bool,
+    /// Minimize/hide the main window to the system tray when closing it with
+    /// the window close button (×) instead of exiting the application.
+    #[serde(default = "default_close_to_tray")]
+    pub close_to_tray: bool,
     pub eip_browser_program: String,
     pub eip_browser_args: Vec<String>,
     pub tun_mode: bool,
@@ -106,6 +115,7 @@ impl fmt::Debug for LaunchOptions {
             .field("login_mode_device", &self.login_mode_device)
             .field("client_data_file", &self.client_data_file)
             .field("eip_auto_open", &self.eip_auto_open)
+            .field("close_to_tray", &self.close_to_tray)
             .field("eip_browser_program", &self.eip_browser_program)
             .field("eip_browser_args", &self.eip_browser_args)
             .field("tun_mode", &self.tun_mode)

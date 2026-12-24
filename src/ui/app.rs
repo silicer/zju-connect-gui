@@ -1,6 +1,6 @@
-//! Main `cpui::App` implementation providing 1:1 parity with the former web UI
-//! plus native tray integration, debounced auto-save across all fields, and
-//! dual-fallback browser file picking.
+//! Main `cpui::App` implementation with sidebar navigation, overview dashboard,
+//! unified 3-way proxy mode selector, native tray integration, debounced
+//! auto-save across all fields, and dual-fallback browser file picking.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,13 +8,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cpui::{
-    App, AppControl, Appearance, Color, FileDialog, FileDialogOutcome, Font, Locale, Options, Rect,
-    Scrollbar, Style, Tone, Ui, Window,
+    App, AppControl, Appearance, Color, FileDialog, FileDialogOutcome, Font, IconName, Locale,
+    Options, Rect, Scrollbar, Style, ToastPosition, Tone, Ui, Window,
 };
 
 use crate::backend::browser_detect::{self, BrowserKind, DetectedBrowser};
 use crate::backend::external_links;
-use crate::backend::launch_options::{default_process_proxy_processes, LaunchOptions};
+use crate::backend::launch_options::{
+    default_process_proxy_processes, LaunchOptions, DEFAULT_LOGIN_DOMAIN, DEFAULT_PORT,
+    DEFAULT_PROTOCOL, DEFAULT_SERVER,
+};
 use crate::backend::pending_connect_store::PendingConnectStore;
 use crate::backend::platform;
 use crate::backend::proxy::{self, InputKind, ProxyEvent, ProxyManager, ProxyState};
@@ -30,8 +33,9 @@ use crate::ui::tray::{load_app_icon, TrayManager};
 
 const WINDOW_TITLE: &str = "ZJU Connect";
 const APP_ID: &str = "zju-connect-gui";
-const WINDOW_SIZE: (f32, f32) = (720.0, 640.0);
-const WINDOW_MIN_SIZE: (f32, f32) = (560.0, 480.0);
+const WINDOW_SIZE: (f32, f32) = (800.0, 580.0);
+const WINDOW_MIN_SIZE: (f32, f32) = (680.0, 520.0);
+const SIDEBAR_WIDTH: f32 = 196.0;
 const PERSIST_DEBOUNCE: Duration = Duration::from_millis(400);
 
 const DIALOG_INPUT: &str = "zju-input-dialog";
@@ -44,9 +48,96 @@ const CAPTCHA_MAX_DRAW_H: f32 = 300.0;
 const CAPTCHA_MARKER_RADIUS: f32 = 9.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    Settings,
+enum Page {
+    Overview,
+    Account,
+    Eip,
     Logs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProxyMode {
+    ProxyOnly,
+    Process,
+    GlobalVpn,
+}
+
+impl ProxyMode {
+    fn from_options(opts: &LaunchOptions) -> Self {
+        if opts.tun_mode {
+            Self::GlobalVpn
+        } else if opts.process_proxy_enabled && proxy::perproc::is_supported() {
+            Self::Process
+        } else {
+            Self::ProxyOnly
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::ProxyOnly => "仅代理",
+            Self::Process => "进程代理",
+            Self::GlobalVpn => "全局 VPN",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::ProxyOnly => {
+                "仅开启本地 SOCKS5 / HTTP 代理端口，不接管系统路由，无需管理员权限。"
+            }
+            Self::Process => {
+                "仅拦截指定进程流量并转发至 VPN，其余流量直连（需要管理员/root 权限）。"
+            }
+            Self::GlobalVpn => {
+                "创建虚拟网卡接管内网路由，适合全局访问校内/公司内网（需要管理员/root 权限）。"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoginIdentity {
+    Browser,
+    Device,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogFilter {
+    All,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+fn classify_log_line(line: &str) -> LogLevel {
+    let upper = line.to_ascii_uppercase();
+    if upper.contains("ERROR")
+        || upper.contains("[ERR]")
+        || upper.contains("FATAL")
+        || upper.contains("PANIC")
+        || line.contains("失败")
+    {
+        LogLevel::Error
+    } else if upper.contains("WARN") || line.contains("警告") {
+        LogLevel::Warn
+    } else {
+        LogLevel::Info
+    }
+}
+
+fn format_duration_hms(d: Duration) -> String {
+    let total = d.as_secs();
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    format!("{h:02}:{m:02}:{s:02}")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,7 +216,7 @@ struct ZjuConnectApp {
     shutting_down: bool,
     relaunched_elevated: bool,
 
-    tab: Tab,
+    page: Page,
     options: LaunchOptions,
     process_proxy_text: String,
     eip_browser_args_text: String,
@@ -136,11 +227,13 @@ struct ZjuConnectApp {
     dirty_since: Option<Instant>,
     save_generation: u64,
     pending_reconnect_hint: bool,
+    reconnect_after_stop: bool,
 
     running: bool,
     ready: bool,
     starting: bool,
     stopping: bool,
+    connected_at: Option<Instant>,
     status_message: String,
     process_proxy_error: String,
 
@@ -150,6 +243,8 @@ struct ZjuConnectApp {
 
     logs: VecDeque<(u64, String)>,
     next_log_seq: u64,
+    log_search: String,
+    log_filter: LogFilter,
 
     modal: ActiveModal,
     modal_needs_sync: bool,
@@ -178,6 +273,7 @@ impl ZjuConnectApp {
         let snap = ctx.manager.snapshot();
         let running = snap.session_active;
         let ready = snap.ready;
+        let connected_at = if ready { Some(Instant::now()) } else { None };
         let process_proxy_error = snap.process_proxy_error.unwrap_or_default();
 
         let mut modal = ActiveModal::None;
@@ -232,7 +328,7 @@ impl ZjuConnectApp {
             main_window_seen: false,
             shutting_down: false,
             relaunched_elevated: false,
-            tab: Tab::Settings,
+            page: Page::Overview,
             options,
             process_proxy_text,
             eip_browser_args_text,
@@ -242,10 +338,12 @@ impl ZjuConnectApp {
             dirty_since: None,
             save_generation: 0,
             pending_reconnect_hint: false,
+            reconnect_after_stop: false,
             running,
             ready,
             starting: false,
             stopping: false,
+            connected_at,
             status_message: String::new(),
             process_proxy_error,
             loading_browsers: true,
@@ -253,6 +351,8 @@ impl ZjuConnectApp {
             opening_eip: false,
             logs: VecDeque::new(),
             next_log_seq: 0,
+            log_search: String::new(),
+            log_filter: LogFilter::All,
             modal,
             modal_needs_sync,
             modal_input_value: String::new(),
@@ -305,6 +405,33 @@ impl ZjuConnectApp {
         }
     }
 
+    fn apply_proxy_mode(&mut self, mode: ProxyMode) {
+        match mode {
+            ProxyMode::ProxyOnly => {
+                self.options.tun_mode = false;
+                self.options.process_proxy_enabled = false;
+            }
+            ProxyMode::Process => {
+                self.options.tun_mode = false;
+                self.options.process_proxy_enabled = true;
+                if self.options.process_proxy_processes.is_empty() {
+                    let typed = Self::parse_lines(&self.process_proxy_text);
+                    if typed.is_empty() {
+                        let defaults = default_process_proxy_processes();
+                        self.process_proxy_text = defaults.join("\n");
+                        self.options.process_proxy_processes = defaults;
+                    } else {
+                        self.options.process_proxy_processes = typed;
+                    }
+                }
+            }
+            ProxyMode::GlobalVpn => {
+                self.options.tun_mode = true;
+            }
+        }
+        self.persist_now(true);
+    }
+
     fn append_logs(&mut self, lines: Vec<String>) {
         if lines.is_empty() {
             return;
@@ -339,8 +466,15 @@ impl ZjuConnectApp {
                 running,
                 ..
             } => {
+                let was_ready = self.ready;
                 self.running = running;
                 self.ready = state == ProxyState::Connected;
+                if self.ready && !was_ready {
+                    self.connected_at = Some(Instant::now());
+                } else if !running {
+                    self.connected_at = None;
+                }
+
                 if let Some(msg) = message {
                     self.status_message = msg;
                 } else if let Some(awaiting) = awaiting {
@@ -360,6 +494,11 @@ impl ZjuConnectApp {
                 }
                 self.starting = false;
                 self.stopping = false;
+
+                if state == ProxyState::Stopped && !running && self.reconnect_after_stop {
+                    self.reconnect_after_stop = false;
+                    let _ = self.on_start();
+                }
             }
             ProxyEvent::NeedInput { kind, prompt } => {
                 let title = match kind {
@@ -409,6 +548,7 @@ impl ZjuConnectApp {
                 self.status_message = msg;
                 self.starting = false;
                 self.stopping = false;
+                self.reconnect_after_stop = false;
             }
         }
     }
@@ -539,6 +679,7 @@ impl ZjuConnectApp {
         self.status_message = "正在启动...".to_string();
         self.process_proxy_error.clear();
         self.pending_reconnect_hint = false;
+        self.reconnect_after_stop = false;
 
         let prepared = prepare_options(self.options.clone());
         if let Err(err) = prepared.validate() {
@@ -609,7 +750,17 @@ impl ZjuConnectApp {
         self.status_message = "正在停止...".to_string();
         if let Err(err) = self.manager.stop() {
             self.stopping = false;
+            self.reconnect_after_stop = false;
             self.status_message = format!("停止失败：{err}");
+        }
+    }
+
+    fn on_reconnect(&mut self) {
+        if self.running {
+            self.reconnect_after_stop = true;
+            self.on_stop();
+        } else {
+            let _ = self.on_start();
         }
     }
 
@@ -705,387 +856,987 @@ impl ZjuConnectApp {
         choices
     }
 
-    fn render_header(&mut self, ui: &mut Ui<'_>) {
+    fn status_badge(&self) -> (&'static str, Tone) {
+        if !self.running {
+            ("未连接", Tone::Neutral)
+        } else if self.ready {
+            ("已连接", Tone::Success)
+        } else {
+            ("连接中...", Tone::Warning)
+        }
+    }
+
+    fn render_sidebar(&mut self, ui: &mut Ui<'_>) {
+        let (status_label, status_tone) = self.status_badge();
+        let mode = ProxyMode::from_options(&self.options);
+        let log_count = self.logs.len();
+
+        ui.column()
+            .w(SIDEBAR_WIDTH)
+            .h_fill()
+            .bg_surface()
+            .p(14)
+            .gap(6)
+            .children(|ui| {
+                // Subtle brand header (keeps the emblem understated)
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .gap(8)
+                    .pb(8)
+                    .children(|ui| {
+                        if let Some(icon) = &self.icon {
+                            ui.image(icon).size(20.0, 20.0).alt("ZJU Connect");
+                        }
+                        ui.text("ZJU Connect").font_semibold();
+                        ui.spacer();
+                        ui.badge("aTrust").tone(Tone::Neutral);
+                    });
+
+                ui.separator();
+
+                ui.sidebar_label("导航");
+                ui.sidebar_item(&mut self.page, Page::Overview, "连接总览")
+                    .icon(IconName::Zap);
+                ui.sidebar_item(&mut self.page, Page::Account, "账号与路由")
+                    .icon(IconName::Compass);
+                ui.sidebar_item(&mut self.page, Page::Eip, "EIP 与高级")
+                    .icon(IconName::Settings);
+                if log_count > 0 {
+                    ui.sidebar_item(&mut self.page, Page::Logs, "运行日志")
+                        .icon(IconName::Terminal)
+                        .badge(log_count);
+                } else {
+                    ui.sidebar_item(&mut self.page, Page::Logs, "运行日志")
+                        .icon(IconName::Terminal);
+                }
+
+                ui.spacer();
+
+                // Compact live status card in sidebar footer
+                ui.column()
+                    .w_fill()
+                    .bg_muted()
+                    .rounded_md()
+                    .p(10)
+                    .gap(6)
+                    .children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .justify_between()
+                            .gap(6)
+                            .children(|ui| {
+                                ui.badge(status_label).tone(status_tone);
+                                ui.text(mode.label()).text_size(11).muted();
+                            });
+
+                        if let Some(since) = self.connected_at {
+                            ui.text(format!("已运行 {}", format_duration_hms(since.elapsed())))
+                                .text_size(11)
+                                .muted()
+                                .tabular_nums(true);
+                        } else if !self.status_message.is_empty() {
+                            ui.text(&self.status_message).text_size(11).muted();
+                        } else {
+                            ui.text(DEFAULT_SERVER).text_size(11).muted();
+                        }
+                    });
+
+                if ui
+                    .button("退出程序")
+                    .outline()
+                    .w_fill()
+                    .icon(IconName::Power)
+                    .tooltip("停止代理并退出程序")
+                    .clicked()
+                {
+                    if self.running || self.starting {
+                        self.modal = ActiveModal::QuitConfirm;
+                        self.modal_needs_sync = true;
+                    } else {
+                        self.flush_dirty_settings();
+                        self.shutting_down = true;
+                        ui.quit();
+                    }
+                }
+
+                let close_hint = if self.tray.is_some() {
+                    if self.options.close_to_tray {
+                        "点 × 隐藏到托盘后台运行"
+                    } else {
+                        "点 × 将直接退出程序"
+                    }
+                } else {
+                    "无系统托盘，点 × 直接退出"
+                };
+                ui.row().w_fill().justify_center().pt(2).children(|ui| {
+                    ui.text(close_hint).text_size(11).muted();
+                });
+            });
+    }
+
+    fn render_proxy_mode_selector(&mut self, ui: &mut Ui<'_>, show_edit_link: bool) {
+        let perproc_supported = proxy::perproc::is_supported() && !cfg!(target_os = "macos");
+        let mut mode = ProxyMode::from_options(&self.options);
+        let proc_count = self.options.process_proxy_processes.len();
+
+        ui.column().w_fill().gap(8).children(|ui| {
+            ui.row()
+                .w_fill()
+                .items_center()
+                .justify_between()
+                .gap(8)
+                .children(|ui| {
+                    ui.text("代理模式").text_sm().font_medium();
+                    if show_edit_link && mode == ProxyMode::Process && perproc_supported {
+                        if ui.button("编辑进程列表 →").link().small().clicked() {
+                            self.page = Page::Account;
+                        }
+                    } else if self.needs_elevation() && !platform::is_process_elevated() {
+                        let warn = ui.theme().warning;
+                        ui.text("需要管理员/root 权限")
+                            .text_size(11)
+                            .text_color(warn);
+                    }
+                });
+
+            let changed = ui.segmented(&mut mode).w_fill().children(|g| {
+                g.item(ProxyMode::ProxyOnly, "仅代理").icon(IconName::Plug);
+                if proc_count > 0 {
+                    g.item(ProxyMode::Process, "进程代理")
+                        .icon(IconName::Cpu)
+                        .hidden(!perproc_supported)
+                        .badge(proc_count);
+                } else {
+                    g.item(ProxyMode::Process, "进程代理")
+                        .icon(IconName::Cpu)
+                        .hidden(!perproc_supported);
+                }
+                g.item(ProxyMode::GlobalVpn, "全局 VPN")
+                    .icon(IconName::Globe);
+            });
+
+            if changed {
+                self.apply_proxy_mode(mode);
+            }
+
+            ui.text(mode.description()).text_size(11).muted();
+        });
+    }
+
+    fn render_overview_page(&mut self, ui: &mut Ui<'_>) {
+        ui.scroll()
+            .fill()
+            .scrollbar(Scrollbar::Auto)
+            .gap(14)
+            .pr(4)
+            .children(|ui| {
+                // Contextual error / reconnect banners
+                if self.running && !self.process_proxy_error.is_empty() {
+                    ui.alert(format!(
+                        "{}（当前为直连，指定进程的流量不会经由 VPN）",
+                        self.process_proxy_error
+                    ))
+                    .title("进程代理未启动")
+                    .danger();
+                }
+
+                if self.running && self.pending_reconnect_hint {
+                    let warn_border = ui.theme().warning;
+                    ui.row()
+                        .w_fill()
+                        .bg_surface()
+                        .border(1, warn_border)
+                        .rounded_md()
+                        .px(12)
+                        .py(8)
+                        .items_center()
+                        .justify_between()
+                        .gap(10)
+                        .children(|ui| {
+                            ui.text("设置已自动保存，部分连接参数需断开重连后生效。")
+                                .text_sm();
+                            if ui
+                                .button("立即重连")
+                                .outline()
+                                .small()
+                                .icon(IconName::Refresh)
+                                .clicked()
+                            {
+                                self.on_reconnect();
+                            }
+                        });
+                }
+
+                // Hero Connection Card
+                let (status_label, status_tone) = self.status_badge();
+                let hero_title = if !self.running {
+                    "尚未建立连接"
+                } else if self.ready {
+                    "VPN 已连接"
+                } else {
+                    "正在建立连接..."
+                };
+                let hero_sub = if !self.status_message.is_empty() {
+                    self.status_message.clone()
+                } else if let Some(since) = self.connected_at {
+                    format!(
+                        "{} · 已持续连接 {}",
+                        ProxyMode::from_options(&self.options).label(),
+                        format_duration_hms(since.elapsed())
+                    )
+                } else {
+                    format!(
+                        "{} · {DEFAULT_SERVER}:{DEFAULT_PORT}",
+                        ProxyMode::from_options(&self.options).label()
+                    )
+                };
+
+                ui.column()
+                    .w_fill()
+                    .bg_surface()
+                    .bordered()
+                    .rounded_lg()
+                    .p(18)
+                    .gap(14)
+                    .children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .justify_between()
+                            .gap(12)
+                            .children(|ui| {
+                                ui.column().w_fill().gap(4).children(|ui| {
+                                    ui.row().items_center().gap(8).children(|ui| {
+                                        ui.text(hero_title).text_size(17).font_semibold();
+                                        ui.badge(status_label).tone(status_tone);
+                                    });
+                                    ui.text(&hero_sub).text_sm().muted().tabular_nums(true);
+                                });
+
+                                ui.row().items_center().gap(8).children(|ui| {
+                                    if !self.running {
+                                        if ui
+                                            .button(if self.starting {
+                                                "启动中..."
+                                            } else {
+                                                "立即连接"
+                                            })
+                                            .primary()
+                                            .icon(IconName::Play)
+                                            .loading(self.starting)
+                                            .clicked()
+                                        {
+                                            let _ = self.on_start();
+                                        }
+                                    } else if ui
+                                        .button(if self.stopping {
+                                            "停止中..."
+                                        } else {
+                                            "断开连接"
+                                        })
+                                        .danger()
+                                        .icon(IconName::Stop)
+                                        .loading(self.stopping)
+                                        .clicked()
+                                    {
+                                        self.on_stop();
+                                    }
+
+                                    if ui
+                                        .button(if self.opening_eip {
+                                            "打开中..."
+                                        } else {
+                                            "打开 EIP"
+                                        })
+                                        .outline()
+                                        .icon(IconName::ExternalLink)
+                                        .loading(self.opening_eip)
+                                        .tooltip("用设置的浏览器打开 EIP 门户")
+                                        .clicked()
+                                    {
+                                        self.on_open_eip();
+                                    }
+                                });
+                            });
+
+                        ui.separator();
+
+                        self.render_proxy_mode_selector(ui, true);
+                    });
+
+                // Bottom 2 equal-height cards with strictly aligned content top/bottom bounds
+                let socks_addr = self.options.socks_bind.clone();
+                let http_addr = self.options.http_bind.clone();
+                let username_display = if self.options.username.trim().is_empty() {
+                    "未填写".to_string()
+                } else {
+                    self.options.username.clone()
+                };
+                let username_empty = self.options.username.trim().is_empty();
+                let identity_label = if self.options.login_mode_device {
+                    "原生客户端"
+                } else {
+                    "浏览器门户"
+                };
+                let eip_auto_label = if self.options.eip_auto_open {
+                    "开启"
+                } else {
+                    "关闭"
+                };
+                let tray_available = self.tray.is_some();
+
+                ui.row().w_fill().items_stretch().gap(12).children(|ui| {
+                    // Left card: Local Proxy Endpoints
+                    ui.column()
+                        .w_fill()
+                        .bg_surface()
+                        .bordered()
+                        .rounded_lg()
+                        .p(16)
+                        .gap(12)
+                        .children(|ui| {
+                            ui.text("本地代理入口").text_sm().font_semibold();
+
+                            // Content container fills remaining height so top of SOCKS5 and
+                            // bottom of HTTP align flush with the right card's content bounds.
+                            ui.column().fill().gap(10).children(|ui| {
+                                ui.row()
+                                    .fill()
+                                    .bg_muted()
+                                    .rounded_md()
+                                    .px(12)
+                                    .py(10)
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(8)
+                                    .children(|ui| {
+                                        ui.column().gap(2).children(|ui| {
+                                            ui.text("SOCKS5").text_size(11).muted();
+                                            ui.text(&socks_addr)
+                                                .mono()
+                                                .text_sm()
+                                                .font_medium()
+                                                .selectable();
+                                        });
+                                        if ui
+                                            .button("复制")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Copy)
+                                            .icon_only()
+                                            .tooltip("复制 SOCKS5 地址")
+                                            .clicked()
+                                        {
+                                            ui.copy_text(&socks_addr);
+                                            ui.toast(format!("已复制 {socks_addr}")).success();
+                                        }
+                                    });
+
+                                ui.row()
+                                    .fill()
+                                    .bg_muted()
+                                    .rounded_md()
+                                    .px(12)
+                                    .py(10)
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(8)
+                                    .children(|ui| {
+                                        ui.column().gap(2).children(|ui| {
+                                            ui.text("HTTP").text_size(11).muted();
+                                            ui.text(&http_addr)
+                                                .mono()
+                                                .text_sm()
+                                                .font_medium()
+                                                .selectable();
+                                        });
+                                        if ui
+                                            .button("复制")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Copy)
+                                            .icon_only()
+                                            .tooltip("复制 HTTP 地址")
+                                            .clicked()
+                                        {
+                                            ui.copy_text(&http_addr);
+                                            ui.toast(format!("已复制 {http_addr}")).success();
+                                        }
+                                    });
+                            });
+                        });
+
+                    // Right card: Active Config Summary + Close-to-tray quick toggle
+                    ui.column()
+                        .w_fill()
+                        .bg_surface()
+                        .bordered()
+                        .rounded_lg()
+                        .p(16)
+                        .gap(12)
+                        .children(|ui| {
+                            ui.text("当前配置摘要").text_sm().font_semibold();
+
+                            // Content container distributes rows from exact top to exact bottom
+                            ui.column().fill().justify_between().gap(8).children(|ui| {
+                                ui.row()
+                                    .w_fill()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(8)
+                                    .children(|ui| {
+                                        ui.text("登录账号").text_sm().muted();
+                                        let t = ui.text(&username_display).text_sm();
+                                        if username_empty {
+                                            t.muted();
+                                        } else {
+                                            t.font_medium();
+                                        }
+                                    });
+
+                                ui.row()
+                                    .w_fill()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(8)
+                                    .children(|ui| {
+                                        ui.text("客户端身份").text_sm().muted();
+                                        ui.text(identity_label).text_sm().font_medium();
+                                    });
+
+                                ui.row()
+                                    .w_fill()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(8)
+                                    .children(|ui| {
+                                        ui.text("首次连接打开 EIP").text_sm().muted();
+                                        ui.text(eip_auto_label).text_sm().font_medium();
+                                    });
+
+                                ui.row()
+                                    .w_fill()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(8)
+                                    .children(|ui| {
+                                        ui.text("关闭后进入托盘").text_sm().muted();
+                                        if ui
+                                            .switch(&mut self.options.close_to_tray, "")
+                                            .disabled(!tray_available)
+                                            .tooltip(if tray_available {
+                                                "开启后点击窗口 × 将隐藏到托盘后台运行"
+                                            } else {
+                                                "当前桌面环境未检测到系统托盘"
+                                            })
+                                            .changed()
+                                        {
+                                            self.persist_now(false);
+                                            let msg = if self.options.close_to_tray {
+                                                "已开启：关闭窗口时隐藏到系统托盘"
+                                            } else {
+                                                "已关闭：关闭窗口时将直接退出程序"
+                                            };
+                                            ui.toast(msg);
+                                        }
+                                    });
+                            });
+                        });
+                });
+            });
+    }
+
+    fn render_account_page(&mut self, ui: &mut Ui<'_>) {
+        // Fixed page header
+        ui.column().w_fill().gap(2).children(|ui| {
+            ui.text("账号与路由").text_size(17).font_semibold();
+            ui.text("账号凭证、本地代理监听地址与进程分流规则（修改自动保存）")
+                .text_size(11)
+                .muted();
+        });
+
+        // Fixed-height scrollable body keeps window height invariant across tabs
+        ui.scroll()
+            .fill()
+            .scrollbar(Scrollbar::Auto)
+            .gap(12)
+            .pr(4)
+            .children(|ui| {
+                // Card 1: Credentials & Login Identity
+                ui.column()
+                    .w_fill()
+                    .bg_surface()
+                    .bordered()
+                    .rounded_lg()
+                    .p(16)
+                    .gap(12)
+                    .children(|ui| {
+                        ui.text("账号凭证").text_sm().font_semibold();
+
+                        ui.grid_cols(2).gap(12).children(|ui| {
+                            ui.column().w_fill().gap(4).children(|ui| {
+                                ui.text("用户名").text_sm().font_medium();
+                                if ui
+                                    .text_input(&mut self.options.username)
+                                    .placeholder("ZJU 学号/工号")
+                                    .changed()
+                                {
+                                    self.mark_dirty(true);
+                                }
+                            });
+                            ui.column().w_fill().gap(4).children(|ui| {
+                                ui.text("密码").text_sm().font_medium();
+                                if ui
+                                    .text_input(&mut self.options.password)
+                                    .placeholder("ZJU 密码")
+                                    .password()
+                                    .revealable()
+                                    .changed()
+                                {
+                                    self.mark_dirty(true);
+                                }
+                            });
+                        });
+
+                        ui.separator();
+
+                        ui.column().w_fill().gap(6).children(|ui| {
+                            ui.text("登录身份").text_sm().font_medium();
+                            let mut identity = if self.options.login_mode_device {
+                                LoginIdentity::Device
+                            } else {
+                                LoginIdentity::Browser
+                            };
+                            let changed = ui.segmented(&mut identity).w_fill().children(|g| {
+                                g.item(LoginIdentity::Browser, "浏览器门户 (browser)");
+                                g.item(LoginIdentity::Device, "原生客户端 (device)");
+                            });
+                            if changed {
+                                self.options.login_mode_device = identity == LoginIdentity::Device;
+                                self.persist_now(true);
+                            }
+                            ui.text(
+                                "默认以浏览器门户身份登录；切换为原生客户端身份时，网关可能要求设备注册。",
+                            )
+                            .text_size(11)
+                            .muted();
+                        });
+                    });
+
+                // Card 2: Local proxy bind addresses
+                ui.column()
+                    .w_fill()
+                    .bg_surface()
+                    .bordered()
+                    .rounded_lg()
+                    .p(16)
+                    .gap(12)
+                    .children(|ui| {
+                        ui.text("本地监听地址").text_sm().font_semibold();
+                        ui.grid_cols(2).gap(12).children(|ui| {
+                            ui.column().w_fill().gap(4).children(|ui| {
+                                ui.text("SOCKS5 监听").text_sm().font_medium();
+                                if ui
+                                    .text_input(&mut self.options.socks_bind)
+                                    .placeholder("127.0.0.1:1080")
+                                    .changed()
+                                {
+                                    self.mark_dirty(true);
+                                }
+                            });
+                            ui.column().w_fill().gap(4).children(|ui| {
+                                ui.text("HTTP 监听").text_sm().font_medium();
+                                if ui
+                                    .text_input(&mut self.options.http_bind)
+                                    .placeholder("127.0.0.1:8888")
+                                    .changed()
+                                {
+                                    self.mark_dirty(true);
+                                }
+                            });
+                        });
+                    });
+
+                // Card 3: Proxy mode & per-process list
+                ui.column()
+                    .w_fill()
+                    .bg_surface()
+                    .bordered()
+                    .rounded_lg()
+                    .p(16)
+                    .gap(12)
+                    .children(|ui| {
+                        ui.text("代理模式与进程分流").text_sm().font_semibold();
+                        self.render_proxy_mode_selector(ui, false);
+
+                        let is_macos = cfg!(target_os = "macos");
+                        let perproc_supported = proxy::perproc::is_supported();
+                        let mode = ProxyMode::from_options(&self.options);
+
+                        if !perproc_supported || is_macos {
+                            ui.text(
+                                "当前平台不支持进程代理（Windows 仅提供 x86_64 版本，macOS 无可用拦截机制）。",
+                            )
+                            .text_size(11)
+                            .muted();
+                        } else if mode == ProxyMode::Process {
+                            ui.separator();
+                            ui.column().w_fill().gap(6).children(|ui| {
+                                ui.text("代理进程列表（每行一个进程名，支持通配符 *）")
+                                    .text_sm()
+                                    .font_medium();
+                                if ui
+                                    .textarea(&mut self.process_proxy_text)
+                                    .multiline(4)
+                                    .mono()
+                                    .no_wrap()
+                                    .placeholder("chrome.exe\nfirefox.exe\nsteam*.exe")
+                                    .changed()
+                                {
+                                    self.options.process_proxy_processes =
+                                        Self::parse_lines(&self.process_proxy_text);
+                                    self.mark_dirty(true);
+                                }
+                                ui.text(
+                                    "修改进程列表后需停止并重新连接生效；代理 TCP + UDP（DNS 查询仍走本地解析）。",
+                                )
+                                .text_size(11)
+                                .muted();
+                                if cfg!(target_os = "windows") {
+                                    ui.text("缺少 WinDivert 驱动时会自动安装（需要管理员权限）。")
+                                        .text_size(11)
+                                        .muted();
+                                }
+                                if cfg!(target_os = "linux") {
+                                    ui.text(
+                                        "通过 eBPF 在 socket 层重写目标地址，需要内核支持 cgroup/eBPF（内核 5.8+）。",
+                                    )
+                                    .text_size(11)
+                                    .muted();
+                                }
+                            });
+                        }
+                    });
+            });
+    }
+
+    fn render_eip_page(&mut self, ui: &mut Ui<'_>) {
+        // Fixed page header
+        ui.column().w_fill().gap(2).children(|ui| {
+            ui.text("EIP 与高级").text_size(17).font_semibold();
+            ui.text("EIP 门户浏览器设置、窗口托盘行为与诊断选项")
+                .text_size(11)
+                .muted();
+        });
+
+        ui.scroll()
+            .fill()
+            .scrollbar(Scrollbar::Auto)
+            .gap(12)
+            .pr(4)
+            .children(|ui| {
+                // Card 1: EIP Portal
+                ui.column()
+                    .w_fill()
+                    .bg_surface()
+                    .bordered()
+                    .rounded_lg()
+                    .p(16)
+                    .gap(12)
+                    .children(|ui| {
+                        ui.text("EIP 门户").text_sm().font_semibold();
+
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .justify_between()
+                            .gap(12)
+                            .children(|ui| {
+                                ui.column().w_fill().gap(2).children(|ui| {
+                                    ui.text("首次连接成功后自动打开 EIP").text_sm().font_medium();
+                                    ui.text("本次运行仅自动打开一次，断开重连后不再重复触发")
+                                        .text_size(11)
+                                        .muted();
+                                });
+                                if ui.switch(&mut self.options.eip_auto_open, "").changed() {
+                                    self.persist_now(false);
+                                }
+                            });
+
+                        ui.separator();
+
+                        ui.column().w_fill().gap(6).children(|ui| {
+                            ui.text("EIP 浏览器（留空使用系统默认浏览器）")
+                                .text_sm()
+                                .font_medium();
+                            let choices = self.browser_select_options();
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                if ui
+                                    .select(&mut self.eip_browser_choice, &choices)
+                                    .w_fill()
+                                    .changed()
+                                {
+                                    self.options.eip_browser_program =
+                                        self.eip_browser_choice.clone();
+                                    self.persist_now(false);
+                                }
+                                if ui
+                                    .button(if self.loading_browsers { "检测中" } else { "检测" })
+                                    .outline()
+                                    .disabled(self.loading_browsers)
+                                    .clicked()
+                                {
+                                    self.refresh_browsers();
+                                }
+                                if ui
+                                    .button(if self.browsing { "等待选择" } else { "浏览…" })
+                                    .outline()
+                                    .disabled(self.browsing)
+                                    .clicked()
+                                {
+                                    self.browsing = true;
+                                    if platform::is_process_elevated() {
+                                        self.spawn_fallback_file_picker();
+                                    } else {
+                                        ui.show_file_dialog(
+                                            FILE_DIALOG_BROWSER,
+                                            FileDialog::open_file().title("选择浏览器可执行文件"),
+                                        );
+                                    }
+                                }
+                            });
+                        });
+
+                        let mut advanced_open = self.advanced_browser_open;
+                        ui.collapsible("高级：浏览器启动参数")
+                            .open(&mut advanced_open)
+                            .children(|ui| {
+                                ui.text("浏览器参数（每行一个，追加在 EIP 地址之前）")
+                                    .text_size(11)
+                                    .muted();
+                                if ui
+                                    .textarea(&mut self.eip_browser_args_text)
+                                    .multiline(3)
+                                    .mono()
+                                    .no_wrap()
+                                    .placeholder("--kiosk\n--new-window")
+                                    .changed()
+                                {
+                                    self.options.eip_browser_args =
+                                        Self::parse_lines(&self.eip_browser_args_text);
+                                    self.mark_dirty(false);
+                                }
+                            });
+                        self.advanced_browser_open = advanced_open;
+                    });
+
+                // Card 2: Window behavior & Diagnostics
+                let tray_available = self.tray.is_some();
+                ui.column()
+                    .w_fill()
+                    .bg_surface()
+                    .bordered()
+                    .rounded_lg()
+                    .p(16)
+                    .gap(12)
+                    .children(|ui| {
+                        ui.text("窗口与诊断").text_sm().font_semibold();
+
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .justify_between()
+                            .gap(12)
+                            .children(|ui| {
+                                ui.column().w_fill().gap(2).children(|ui| {
+                                    ui.text("关闭窗口时最小化到托盘").text_sm().font_medium();
+                                    ui.text(if tray_available {
+                                        "点击右上角 × 时隐藏到系统托盘，保持 VPN 在后台稳定运行，无需常驻前台"
+                                    } else {
+                                        "当前桌面环境未检测到系统托盘，关闭窗口将直接退出程序"
+                                    })
+                                    .text_size(11)
+                                    .muted();
+                                });
+                                if ui
+                                    .switch(&mut self.options.close_to_tray, "")
+                                    .disabled(!tray_available)
+                                    .changed()
+                                {
+                                    self.persist_now(false);
+                                }
+                            });
+
+                        ui.separator();
+
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .justify_between()
+                            .gap(12)
+                            .children(|ui| {
+                                ui.column().w_fill().gap(2).children(|ui| {
+                                    ui.text("调试转储").text_sm().font_medium();
+                                    ui.text("记录详细连接协议调试信息，仅在排查故障时建议开启")
+                                        .text_size(11)
+                                        .muted();
+                                });
+                                if ui.switch(&mut self.options.debug_dump, "").changed() {
+                                    self.persist_now(true);
+                                }
+                            });
+
+                        ui.separator();
+
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .justify_between()
+                            .gap(8)
+                            .children(|ui| {
+                                ui.text("固定网关配置").text_size(11).muted();
+                                ui.text(format!(
+                                    "{DEFAULT_PROTOCOL} · {DEFAULT_SERVER}:{DEFAULT_PORT} · 域 {DEFAULT_LOGIN_DOMAIN}"
+                                ))
+                                .mono()
+                                .text_size(11)
+                                .muted();
+                            });
+                    });
+            });
+    }
+
+    fn render_logs_page(&mut self, ui: &mut Ui<'_>) {
+        let query = self.log_search.trim().to_ascii_lowercase();
+        let filter = self.log_filter;
+        let filtered_indices: Vec<usize> = self
+            .logs
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, line))| {
+                let level_ok = match filter {
+                    LogFilter::All => true,
+                    LogFilter::Warn => {
+                        matches!(classify_log_line(line), LogLevel::Warn | LogLevel::Error)
+                    }
+                    LogFilter::Error => matches!(classify_log_line(line), LogLevel::Error),
+                };
+                if !level_ok {
+                    return false;
+                }
+                if query.is_empty() {
+                    true
+                } else {
+                    line.to_ascii_lowercase().contains(&query)
+                }
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        // Header row
         ui.row()
             .w_fill()
             .items_center()
             .justify_between()
             .gap(8)
             .children(|ui| {
-                ui.heading("ZJU Connect");
-                ui.row().items_center().gap(8).children(|ui| {
-                    let (label, tone) = if !self.running {
-                        ("未连接", Tone::Neutral)
-                    } else if self.ready {
-                        ("已连接", Tone::Success)
-                    } else {
-                        ("连接中...", Tone::Warning)
-                    };
-                    ui.badge(label).tone(tone);
-                    if !self.status_message.is_empty() {
-                        ui.text(&self.status_message).text_sm().muted();
+                ui.column().gap(2).children(|ui| {
+                    ui.text("运行日志").text_size(17).font_semibold();
+                    ui.text(format!(
+                        "显示 {} / 共 {} 条（最多保留 {} 条）",
+                        filtered_indices.len(),
+                        self.logs.len(),
+                        MAX_LOG_LINES
+                    ))
+                    .text_size(11)
+                    .muted()
+                    .tabular_nums(true);
+                });
+
+                ui.row().items_center().gap(6).children(|ui| {
+                    if ui
+                        .button("复制")
+                        .outline()
+                        .small()
+                        .icon(IconName::Copy)
+                        .disabled(filtered_indices.is_empty())
+                        .clicked()
+                    {
+                        let joined: String = filtered_indices
+                            .iter()
+                            .filter_map(|&idx| self.logs.get(idx).map(|(_, l)| l.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        ui.copy_text(&joined);
+                        ui.toast(format!("已复制 {} 条日志", filtered_indices.len()))
+                            .success();
+                    }
+                    if ui
+                        .button("清空")
+                        .outline()
+                        .small()
+                        .icon(IconName::Trash)
+                        .disabled(self.logs.is_empty())
+                        .clicked()
+                    {
+                        self.logs.clear();
                     }
                 });
             });
 
-        if self.running && !self.process_proxy_error.is_empty() {
-            ui.alert(format!(
-                "{}（当前为直连，指定进程的流量不会经由 VPN）",
-                self.process_proxy_error
-            ))
-            .title("进程代理未启动")
-            .danger();
-        }
-
-        if self.running && self.pending_reconnect_hint {
-            ui.alert("设置已自动保存，部分连接参数需断开重连后生效。")
-                .warning();
-        }
-    }
-
-    fn render_settings_tab(&mut self, ui: &mut Ui<'_>) {
-        ui.scroll()
-            .w_fill()
-            .h_fill()
-            .scrollbar(Scrollbar::Auto)
-            .gap(10)
-            .pr(4)
-            .children(|ui| {
-                // Username & password
-                ui.grid_cols(2).gap(12).children(|ui| {
-                    ui.column().w_fill().gap(4).children(|ui| {
-                        ui.text("用户名").text_sm().font_medium();
-                        if ui
-                            .text_input(&mut self.options.username)
-                            .placeholder("ZJU 学号/工号")
-                            .changed()
-                        {
-                            self.mark_dirty(true);
-                        }
-                    });
-                    ui.column().w_fill().gap(4).children(|ui| {
-                        ui.text("密码").text_sm().font_medium();
-                        if ui
-                            .text_input(&mut self.options.password)
-                            .placeholder("ZJU 密码")
-                            .password()
-                            .revealable()
-                            .changed()
-                        {
-                            self.mark_dirty(true);
-                        }
-                    });
-                });
-
-                // Bind addresses
-                ui.grid_cols(2).gap(12).children(|ui| {
-                    ui.column().w_fill().gap(4).children(|ui| {
-                        ui.text("SOCKS5 监听").text_sm().font_medium();
-                        if ui
-                            .text_input(&mut self.options.socks_bind)
-                            .placeholder("127.0.0.1:1080")
-                            .changed()
-                        {
-                            self.mark_dirty(true);
-                        }
-                    });
-                    ui.column().w_fill().gap(4).children(|ui| {
-                        ui.text("HTTP 监听").text_sm().font_medium();
-                        if ui
-                            .text_input(&mut self.options.http_bind)
-                            .placeholder("127.0.0.1:8888")
-                            .changed()
-                        {
-                            self.mark_dirty(true);
-                        }
-                    });
-                });
-
-                // Proxy-only / per-process proxy section
-                let mut proxy_only = !self.options.tun_mode;
-                if ui
-                    .checkbox(&mut proxy_only, "仅代理（不启用全局 VPN）")
-                    .changed()
-                {
-                    self.options.tun_mode = !proxy_only;
-                    self.persist_now(true);
-                }
-
-                let is_macos = cfg!(target_os = "macos");
-                let perproc_supported = proxy::perproc::is_supported();
-                if !is_macos && proxy_only {
-                    if perproc_supported {
-                        let border_color = ui.theme().border;
-                        ui.column()
-                            .w_fill()
-                            .ml(16)
-                            .pl(12)
-                            .gap(6)
-                            .border(1, border_color)
-                            .rounded_md()
-                            .py(8)
-                            .pr(8)
-                            .children(|ui| {
-                                if ui
-                                    .checkbox(
-                                        &mut self.options.process_proxy_enabled,
-                                        "启用进程代理（仅代理指定进程）",
-                                    )
-                                    .changed()
-                                {
-                                    if self.options.process_proxy_enabled
-                                        && self.options.process_proxy_processes.is_empty()
-                                    {
-                                        let typed = Self::parse_lines(&self.process_proxy_text);
-                                        if typed.is_empty() {
-                                            let defaults = default_process_proxy_processes();
-                                            self.process_proxy_text = defaults.join("\n");
-                                            self.options.process_proxy_processes = defaults;
-                                        } else {
-                                            self.options.process_proxy_processes = typed;
-                                        }
-                                    }
-                                    self.persist_now(true);
-                                }
-
-                                if self.options.process_proxy_enabled {
-                                    ui.text("代理进程列表（每行一个进程名，支持通配符 *）：")
-                                        .text_sm()
-                                        .muted();
-                                    if ui
-                                        .textarea(&mut self.process_proxy_text)
-                                        .multiline(4)
-                                        .mono()
-                                        .no_wrap()
-                                        .placeholder("chrome.exe\nfirefox.exe\nsteam*.exe")
-                                        .changed()
-                                    {
-                                        self.options.process_proxy_processes =
-                                            Self::parse_lines(&self.process_proxy_text);
-                                        self.mark_dirty(true);
-                                    }
-                                    ui.text("💡 修改进程列表后，需停止并重新连接才生效；代理 TCP + UDP（DNS 查询仍走本地解析）")
-                                        .text_sm()
-                                        .muted();
-                                    if self.needs_elevation() && !platform::is_process_elevated() {
-                                        let warn = ui.theme().warning;
-                                        ui.text("⚠️ 此功能需要管理员/root 权限")
-                                            .text_sm()
-                                            .text_color(warn);
-                                    }
-                                    if cfg!(target_os = "windows") {
-                                        ui.text("💡 缺少 WinDivert 驱动时会自动安装（需要管理员权限）")
-                                            .text_sm()
-                                            .muted();
-                                    }
-                                    if cfg!(target_os = "linux") {
-                                        ui.text("💡 通过 eBPF 在 socket 层重写目标地址，需要内核支持 cgroup/eBPF（内核 5.8+）")
-                                            .text_sm()
-                                            .muted();
-                                    }
-                                }
-                            });
-                    } else {
-                        ui.text("💡 当前平台不支持进程代理（Windows 仅提供 x86_64 版本，macOS 无可用拦截机制）")
-                            .text_sm()
-                            .muted();
-                    }
-                }
-
-                // Debug dump & login mode
-                if ui
-                    .checkbox(&mut self.options.debug_dump, "调试转储")
-                    .changed()
-                {
-                    self.persist_now(true);
-                }
-
-                if ui
-                    .checkbox(&mut self.options.login_mode_device, "客户端模式")
-                    .changed()
-                {
-                    self.persist_now(true);
-                }
-                ui.text("💡 不勾选时以浏览器门户身份登录（-login-mode browser）；勾选后以原生客户端身份登录（-login-mode device），网关可能要求设备注册")
-                    .text_sm()
-                    .muted();
-
-                ui.separator();
-
-                // EIP settings
-                if ui
-                    .checkbox(
-                        &mut self.options.eip_auto_open,
-                        "首次连接成功后自动打开 EIP（本次运行仅一次，断开重连不再打开）",
-                    )
-                    .changed()
-                {
-                    self.persist_now(false);
-                }
-
-                ui.column().w_fill().gap(4).children(|ui| {
-                    ui.text("EIP 浏览器（留空使用系统默认浏览器）")
-                        .text_sm()
-                        .muted();
-                    let choices = self.browser_select_options();
-                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        if ui
-                            .select(&mut self.eip_browser_choice, &choices)
-                            .w_fill()
-                            .changed()
-                        {
-                            self.options.eip_browser_program = self.eip_browser_choice.clone();
-                            self.persist_now(false);
-                        }
-                        if ui
-                            .button(if self.loading_browsers { "检测中" } else { "检测" })
-                            .outline()
-                            .disabled(self.loading_browsers)
-                            .clicked()
-                        {
-                            self.refresh_browsers();
-                        }
-                        if ui
-                            .button(if self.browsing { "等待选择" } else { "浏览…" })
-                            .outline()
-                            .disabled(self.browsing)
-                            .clicked()
-                        {
-                            self.browsing = true;
-                            if platform::is_process_elevated() {
-                                self.spawn_fallback_file_picker();
-                            } else {
-                                ui.show_file_dialog(
-                                    FILE_DIALOG_BROWSER,
-                                    FileDialog::open_file().title("选择浏览器可执行文件"),
-                                );
-                            }
-                        }
-                    });
-                });
-
-                let mut advanced_open = self.advanced_browser_open;
-                ui.collapsible("高级：浏览器启动参数")
-                    .open(&mut advanced_open)
-                    .children(|ui| {
-                        ui.text("浏览器参数（每行一个，追加在 EIP 地址之前）")
-                            .text_sm()
-                            .muted();
-                        if ui
-                            .textarea(&mut self.eip_browser_args_text)
-                            .multiline(3)
-                            .mono()
-                            .no_wrap()
-                            .placeholder("--kiosk\n--new-window")
-                            .changed()
-                        {
-                            self.options.eip_browser_args =
-                                Self::parse_lines(&self.eip_browser_args_text);
-                            self.mark_dirty(false);
-                        }
-                    });
-                self.advanced_browser_open = advanced_open;
+        // Search & level filter bar
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
+            ui.text_input(&mut self.log_search)
+                .placeholder("搜索日志关键词...")
+                .w_fill();
+            ui.segmented(&mut self.log_filter).small().children(|g| {
+                g.item(LogFilter::All, "全部");
+                g.item(LogFilter::Warn, "警告+");
+                g.item(LogFilter::Error, "错误");
             });
-
-        // Bottom action bar kept pinned outside scroll area
-        ui.separator();
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            if !self.running {
-                if ui
-                    .button(if self.starting {
-                        "启动中..."
-                    } else {
-                        "立即连接"
-                    })
-                    .primary()
-                    .loading(self.starting)
-                    .clicked()
-                {
-                    let _ = self.on_start();
-                }
-            } else if ui
-                .button(if self.stopping {
-                    "停止中..."
-                } else {
-                    "断开连接"
-                })
-                .loading(self.stopping)
-                .clicked()
-            {
-                self.on_stop();
-            }
-
-            if ui
-                .button(if self.opening_eip {
-                    "正在打开..."
-                } else {
-                    "打开 EIP"
-                })
-                .outline()
-                .loading(self.opening_eip)
-                .tooltip("用设置的浏览器打开 EIP 门户")
-                .clicked()
-            {
-                self.on_open_eip();
-            }
-
-            ui.spacer();
-
-            if ui
-                .button("退出程序")
-                .outline()
-                .tooltip("停止代理并退出程序")
-                .clicked()
-            {
-                if self.running || self.starting {
-                    self.modal = ActiveModal::QuitConfirm;
-                    self.modal_needs_sync = true;
-                } else {
-                    self.flush_dirty_settings();
-                    self.shutting_down = true;
-                    ui.quit();
-                }
-            }
         });
-    }
 
-    fn render_logs_tab(&mut self, ui: &mut Ui<'_>) {
-        ui.row()
-            .w_fill()
-            .items_center()
-            .justify_between()
-            .children(|ui| {
-                ui.text(format!(
-                    "共 {} 条（最多保留 {} 条）",
-                    self.logs.len(),
-                    MAX_LOG_LINES
-                ))
-                .text_sm()
-                .muted();
-                if ui.button("清空").outline().small().clicked() {
-                    self.logs.clear();
-                }
-            });
-
-        let log_count = self.logs.len();
+        // Virtualized log list filling the remaining fixed pane height
         let bg = ui.theme().surface;
         let border = ui.theme().border;
         let radius = ui.theme().radius;
+        let warn_color = ui.theme().warning;
+        let danger_color = ui.theme().danger;
         let style = Style::column()
             .fill()
             .p(8)
             .bg(bg)
             .border(1, border)
             .rounded(radius);
-        ui.list(log_count)
+
+        let count = filtered_indices.len();
+        ui.list(count)
             .estimated_row_height(20)
             .style(style)
             .scrollbar(Scrollbar::Auto)
             .stick_to_end()
-            .row_key(|row| self.logs.get(row).map_or(row as u64, |(seq, _)| *seq))
+            .row_key(|row| {
+                filtered_indices
+                    .get(row)
+                    .and_then(|&idx| self.logs.get(idx))
+                    .map_or(row as u64, |(seq, _)| *seq)
+            })
             .show(|ui, row| {
-                if let Some((_, line)) = self.logs.get(row) {
-                    ui.text(line).mono().text_sm().selectable().w_fill();
+                if let Some(&idx) = filtered_indices.get(row) {
+                    if let Some((_, line)) = self.logs.get(idx) {
+                        let t = ui.text(line).mono().text_sm().selectable().w_fill();
+                        match classify_log_line(line) {
+                            LogLevel::Error => {
+                                t.text_color(danger_color);
+                            }
+                            LogLevel::Warn => {
+                                t.text_color(warn_color);
+                            }
+                            LogLevel::Info => {}
+                        }
+                    }
                 }
             });
     }
@@ -1317,7 +2068,7 @@ impl ZjuConnectApp {
             }
         }
 
-        // Quit confirmation dialog (only when quitting from window while running/starting)
+        // Quit confirmation dialog (when quitting from window while running/starting)
         if matches!(self.modal, ActiveModal::QuitConfirm) {
             let confirmed = ui
                 .alert_dialog(DIALOG_QUIT, "退出程序")
@@ -1392,8 +2143,10 @@ impl App for ZjuConnectApp {
             return;
         }
 
-        // Without a tray icon, closing the main window exits the program.
-        if self.tray.is_none() && self.main_window_seen && app.windows().is_empty() {
+        // Without a tray icon (or when close_to_tray is disabled), closing the
+        // main window exits the program.
+        let keep_in_tray = self.tray.is_some() && self.options.close_to_tray;
+        if !keep_in_tray && self.main_window_seen && app.windows().is_empty() {
             self.flush_dirty_settings();
             self.shutting_down = true;
             app.quit();
@@ -1404,13 +2157,17 @@ impl App for ZjuConnectApp {
         if self.shutting_down || self.relaunched_elevated {
             return true;
         }
-        if self.tray.is_some() {
+        if self.tray.is_some() && self.options.close_to_tray {
             // Closing the window destroys the surface across X11, Wayland,
             // Windows, and macOS while keeping `App::update` and the tray icon
             // running in the background. `open_window(Window::MAIN, ...)` brings
             // the window back with full state preserved.
             self.flush_dirty_settings();
             true
+        } else if self.running || self.starting {
+            self.modal = ActiveModal::QuitConfirm;
+            self.modal_needs_sync = true;
+            false
         } else {
             self.flush_dirty_settings();
             self.shutting_down = true;
@@ -1419,21 +2176,23 @@ impl App for ZjuConnectApp {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        // Guard against stray edge case where `close_requested` happened right
-        // before a frame or `dialog_open` was lost across window reopen.
-        ui.column().fill().p(16).gap(10).children(|ui| {
-            self.render_header(ui);
+        ui.set_toast_position(ToastPosition::BottomRight);
 
-            ui.tabs(
-                &mut self.tab,
-                &[(Tab::Settings, "设置"), (Tab::Logs, "日志")],
-            )
-            .line();
+        let border = ui.theme().border;
+        ui.row().fill().children(|ui| {
+            self.render_sidebar(ui);
+            ui.column().w(1).h_fill().bg(border).children(|_| {});
 
-            match self.tab {
-                Tab::Settings => self.render_settings_tab(ui),
-                Tab::Logs => self.render_logs_tab(ui),
-            }
+            ui.column()
+                .fill()
+                .p(20)
+                .gap(14)
+                .children(|ui| match self.page {
+                    Page::Overview => self.render_overview_page(ui),
+                    Page::Account => self.render_account_page(ui),
+                    Page::Eip => self.render_eip_page(ui),
+                    Page::Logs => self.render_logs_page(ui),
+                });
         });
 
         self.sync_and_render_modals(ui);

@@ -1,7 +1,7 @@
 use crate::backend::fs_util::{read_private_for_user, write_private_for_user};
 use crate::backend::launch_options::{
     default_process_proxy_processes, normalize_launch_options, LaunchOptions, DEFAULT_AUTH_TYPE,
-    DEFAULT_CLIENT_DATA_FILE, DEFAULT_EIP_AUTO_OPEN, DEFAULT_LOGIN_DOMAIN,
+    DEFAULT_CLIENT_DATA_FILE, DEFAULT_CLOSE_TO_TRAY, DEFAULT_EIP_AUTO_OPEN, DEFAULT_LOGIN_DOMAIN,
     DEFAULT_LOGIN_MODE_DEVICE, DEFAULT_PORT, DEFAULT_PROTOCOL, DEFAULT_SECONDARY_DNS_SERVER,
     DEFAULT_SERVER,
 };
@@ -43,6 +43,7 @@ pub fn default_launch_options() -> LaunchOptions {
     defaults.login_domain = DEFAULT_LOGIN_DOMAIN.into();
     defaults.client_data_file = DEFAULT_CLIENT_DATA_FILE.into();
     defaults.eip_auto_open = DEFAULT_EIP_AUTO_OPEN;
+    defaults.close_to_tray = DEFAULT_CLOSE_TO_TRAY;
     defaults.login_mode_device = DEFAULT_LOGIN_MODE_DEVICE;
     defaults.tun_mode = true;
     defaults.process_proxy_processes = default_process_proxy_processes();
@@ -100,6 +101,10 @@ impl UserSettingsStore {
             .as_object()
             .map(|map| map.contains_key("eipAutoOpen"))
             .unwrap_or(false);
+        let has_close_to_tray = raw
+            .as_object()
+            .map(|map| map.contains_key("closeToTray"))
+            .unwrap_or(false);
         let has_process_proxy_processes = raw
             .as_object()
             .map(|map| map.contains_key("proxybridgeProcesses"))
@@ -111,6 +116,9 @@ impl UserSettingsStore {
         options = apply_fixed_defaults(normalize_launch_options(options));
         if !has_eip_auto_open {
             options.eip_auto_open = DEFAULT_EIP_AUTO_OPEN;
+        }
+        if !has_close_to_tray {
+            options.close_to_tray = DEFAULT_CLOSE_TO_TRAY;
         }
         if !has_process_proxy_processes {
             options.process_proxy_processes = default_process_proxy_processes();
@@ -188,6 +196,7 @@ mod tests {
         assert_eq!(defaults.login_domain, DEFAULT_LOGIN_DOMAIN);
         assert_eq!(defaults.client_data_file, DEFAULT_CLIENT_DATA_FILE);
         assert!(defaults.eip_auto_open);
+        assert!(defaults.close_to_tray);
         assert!(defaults.tun_mode);
         assert_eq!(
             defaults.process_proxy_processes,
@@ -225,6 +234,22 @@ mod tests {
 
         let loaded = store.load().unwrap();
         assert!(loaded.process_proxy_processes.is_empty());
+        assert!(loaded.close_to_tray);
+    }
+
+    #[test]
+    fn user_settings_store_load_preserves_explicit_close_to_tray_false() {
+        let tmp = tempdir().unwrap();
+        let store = UserSettingsStore::new(tmp.path());
+        let payload = json!({
+            "username": "alice",
+            "password": "p",
+            "closeToTray": false,
+        });
+        fs::write(tmp.path().join(SETTINGS_FILE_NAME), payload.to_string()).unwrap();
+
+        let loaded = store.load().unwrap();
+        assert!(!loaded.close_to_tray);
     }
 
     #[test]
