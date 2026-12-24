@@ -248,8 +248,6 @@ struct ZjuConnectApp {
     tray_tried: bool,
     waker_registered: bool,
     main_window_seen: bool,
-    pending_minimize: bool,
-    pending_close: bool,
     shutting_down: bool,
     relaunched_elevated: bool,
 
@@ -363,8 +361,6 @@ impl ZjuConnectApp {
             tray_tried: false,
             waker_registered: false,
             main_window_seen: false,
-            pending_minimize: false,
-            pending_close: false,
             shutting_down: false,
             relaunched_elevated: false,
             page: Page::Overview,
@@ -947,7 +943,7 @@ impl ZjuConnectApp {
                     .tooltip("最小化")
                     .clicked()
                 {
-                    self.pending_minimize = true;
+                    ui.minimize_window();
                 }
                 if ui
                     .button("关闭")
@@ -958,7 +954,7 @@ impl ZjuConnectApp {
                     .tooltip(close_tooltip)
                     .clicked()
                 {
-                    self.pending_close = true;
+                    ui.request_close();
                 }
             });
     }
@@ -2207,6 +2203,7 @@ impl App for ZjuConnectApp {
                         )]);
                     }
                 }
+                app.waker().wake();
             }
         }
 
@@ -2218,15 +2215,6 @@ impl App for ZjuConnectApp {
             if since.elapsed() >= PERSIST_DEBOUNCE {
                 self.persist_now(false);
             }
-        }
-
-        if self.pending_minimize {
-            self.pending_minimize = false;
-            app.minimize_window(Window::MAIN);
-        }
-        if self.pending_close {
-            self.pending_close = false;
-            app.request_close(Window::MAIN);
         }
 
         self.process_notifications(app);
