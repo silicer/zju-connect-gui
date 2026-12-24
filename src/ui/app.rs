@@ -1407,16 +1407,21 @@ impl ZjuConnectApp {
                                     .gap(8)
                                     .children(|ui| {
                                         ui.text("关闭后进入托盘").text_sm().muted();
-                                        if ui
-                                            .switch(&mut self.options.close_to_tray, "")
-                                            .disabled(!tray_available)
-                                            .tooltip(if tray_available {
-                                                "开启后点击窗口 × 将隐藏到托盘后台运行"
-                                            } else {
-                                                "当前桌面环境未检测到系统托盘"
-                                            })
-                                            .changed()
-                                        {
+                                        let mut changed = false;
+                                        // Clamp to the 36px track width so cpui's 8px empty-label gap
+                                        // doesn't push the switch left of the right-aligned text above.
+                                        ui.row().w(36).h(20).items_center().children(|ui| {
+                                            changed = ui
+                                                .switch(&mut self.options.close_to_tray, "")
+                                                .disabled(!tray_available)
+                                                .tooltip(if tray_available {
+                                                    "开启后点击窗口 × 将隐藏到托盘后台运行"
+                                                } else {
+                                                    "当前桌面环境未检测到系统托盘"
+                                                })
+                                                .changed();
+                                        });
+                                        if changed {
                                             self.persist_now(false);
                                             let msg = if self.options.close_to_tray {
                                                 "已开启：关闭窗口时隐藏到系统托盘"
@@ -1644,7 +1649,12 @@ impl ZjuConnectApp {
                                         .text_size(11)
                                         .muted();
                                 });
-                                if ui.switch(&mut self.options.eip_auto_open, "").changed() {
+                                let mut eip_auto_changed = false;
+                                ui.row().w(36).h(20).items_center().children(|ui| {
+                                    eip_auto_changed =
+                                        ui.switch(&mut self.options.eip_auto_open, "").changed();
+                                });
+                                if eip_auto_changed {
                                     self.persist_now(false);
                                 }
                             });
@@ -1744,11 +1754,14 @@ impl ZjuConnectApp {
                                     .text_size(11)
                                     .muted();
                                 });
-                                if ui
-                                    .switch(&mut self.options.close_to_tray, "")
-                                    .disabled(!tray_available)
-                                    .changed()
-                                {
+                                let mut close_to_tray_changed = false;
+                                ui.row().w(36).h(20).items_center().children(|ui| {
+                                    close_to_tray_changed = ui
+                                        .switch(&mut self.options.close_to_tray, "")
+                                        .disabled(!tray_available)
+                                        .changed();
+                                });
+                                if close_to_tray_changed {
                                     self.persist_now(false);
                                 }
                             });
@@ -1767,7 +1780,12 @@ impl ZjuConnectApp {
                                         .text_size(11)
                                         .muted();
                                 });
-                                if ui.switch(&mut self.options.debug_dump, "").changed() {
+                                let mut debug_dump_changed = false;
+                                ui.row().w(36).h(20).items_center().children(|ui| {
+                                    debug_dump_changed =
+                                        ui.switch(&mut self.options.debug_dump, "").changed();
+                                });
+                                if debug_dump_changed {
                                     self.persist_now(true);
                                 }
                             });
