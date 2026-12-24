@@ -152,7 +152,6 @@ enum ActiveModal {
     Captcha {
         base64: String,
     },
-    QuitConfirm,
 }
 
 /// Dependencies handed from `main()` to the `cpui` UI thread.
@@ -283,6 +282,8 @@ struct ZjuConnectApp {
 
     modal: ActiveModal,
     modal_needs_sync: bool,
+    confirming_quit: bool,
+    quit_dialog_needs_sync: bool,
     modal_input_value: String,
     modal_submitting: bool,
     decoded_captcha: Option<DecodedCaptcha>,
@@ -390,6 +391,8 @@ impl ZjuConnectApp {
             log_filter: LogFilter::All,
             modal,
             modal_needs_sync,
+            confirming_quit: false,
+            quit_dialog_needs_sync: false,
             modal_input_value: String::new(),
             modal_submitting: false,
             decoded_captcha,
@@ -491,6 +494,19 @@ impl ZjuConnectApp {
         self.modal_needs_sync = true;
     }
 
+    fn request_quit_confirm(&mut self) {
+        self.confirming_quit = true;
+        self.quit_dialog_needs_sync = true;
+    }
+
+    fn cancel_verification_modal(&mut self) {
+        self.clear_modal();
+        self.reconnect_after_stop = false;
+        if self.running || self.starting {
+            self.on_stop();
+        }
+    }
+
     fn handle_proxy_event(&mut self, event: ProxyEvent) {
         match event {
             ProxyEvent::Log(line) => self.append_logs(vec![line]),
@@ -506,7 +522,7 @@ impl ZjuConnectApp {
                 self.ready = state == ProxyState::Connected;
                 if self.ready && !was_ready {
                     self.connected_at = Some(Instant::now());
-                } else if !running {
+                } else if !self.ready {
                     self.connected_at = None;
                 }
 
@@ -522,9 +538,7 @@ impl ZjuConnectApp {
                     self.process_proxy_error.clear();
                     self.pending_reconnect_hint = false;
                 }
-                if (state == ProxyState::Stopped || state == ProxyState::Connected)
-                    && !matches!(self.modal, ActiveModal::QuitConfirm)
-                {
+                if state == ProxyState::Stopped || state == ProxyState::Connected {
                     self.clear_modal();
                 }
                 self.starting = false;
@@ -693,6 +707,7 @@ impl ZjuConnectApp {
             app.open_window(Window::MAIN, self.window_options.clone());
             if !was_open {
                 self.modal_needs_sync = true;
+                self.quit_dialog_needs_sync = true;
             }
         }
     }
@@ -1030,8 +1045,7 @@ impl ZjuConnectApp {
                     .clicked()
                 {
                     if self.running || self.starting {
-                        self.modal = ActiveModal::QuitConfirm;
-                        self.modal_needs_sync = true;
+                        self.request_quit_confirm();
                     } else {
                         self.flush_dirty_settings();
                         self.shutting_down = true;
@@ -1950,23 +1964,24 @@ impl ZjuConnectApp {
                 ActiveModal::None => {
                     ui.close_dialog(DIALOG_INPUT);
                     ui.close_dialog(DIALOG_CAPTCHA);
-                    ui.close_dialog(DIALOG_QUIT);
                 }
                 ActiveModal::Input { .. } => {
                     ui.close_dialog(DIALOG_CAPTCHA);
-                    ui.close_dialog(DIALOG_QUIT);
                     ui.open_dialog(DIALOG_INPUT);
                 }
                 ActiveModal::Captcha { .. } => {
                     ui.close_dialog(DIALOG_INPUT);
-                    ui.close_dialog(DIALOG_QUIT);
                     ui.open_dialog(DIALOG_CAPTCHA);
                 }
-                ActiveModal::QuitConfirm => {
-                    ui.close_dialog(DIALOG_INPUT);
-                    ui.close_dialog(DIALOG_CAPTCHA);
-                    ui.open_dialog(DIALOG_QUIT);
-                }
+            }
+        }
+
+        if self.quit_dialog_needs_sync {
+            self.quit_dialog_needs_sync = false;
+            if self.confirming_quit {
+                ui.open_dialog(DIALOG_QUIT);
+            } else {
+                ui.close_dialog(DIALOG_QUIT);
             }
         }
 
@@ -2036,7 +2051,7 @@ impl ZjuConnectApp {
                 });
             });
             if ui.dialog_dismissed(DIALOG_INPUT) || cancel_now {
-                self.clear_modal();
+                self.cancel_verification_modal();
             } else if submit_now {
                 self.on_submit_text_modal(kind);
             }
@@ -2164,14 +2179,14 @@ impl ZjuConnectApp {
                 self.captcha_points.clear();
             }
             if ui.dialog_dismissed(DIALOG_CAPTCHA) || cancel_now {
-                self.clear_modal();
+                self.cancel_verification_modal();
             } else if submit_now {
                 self.on_submit_captcha();
             }
         }
 
         // Quit confirmation dialog (when quitting from window while running/starting)
-        if matches!(self.modal, ActiveModal::QuitConfirm) {
+        if self.confirming_quit {
             let confirmed = ui
                 .alert_dialog(DIALOG_QUIT, "退出程序")
                 .description("退出程序将断开当前连接，确定吗？")
@@ -2180,11 +2195,12 @@ impl ZjuConnectApp {
                 .danger()
                 .confirmed();
             if confirmed {
+                self.confirming_quit = false;
                 self.flush_dirty_settings();
                 self.shutting_down = true;
                 ui.quit();
             } else if ui.dialog_dismissed(DIALOG_QUIT) {
-                self.modal = ActiveModal::None;
+                self.confirming_quit = false;
             }
         }
     }
@@ -2265,11 +2281,11 @@ impl App for ZjuConnectApp {
             // Windows, and macOS while keeping `App::update` and the tray icon
             // running in the background. `open_window(Window::MAIN, ...)` brings
             // the window back with full state preserved.
+            self.confirming_quit = false;
             self.flush_dirty_settings();
             true
         } else if self.running || self.starting {
-            self.modal = ActiveModal::QuitConfirm;
-            self.modal_needs_sync = true;
+            self.request_quit_confirm();
             false
         } else {
             self.flush_dirty_settings();
@@ -2279,6 +2295,9 @@ impl App for ZjuConnectApp {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        if self.connected_at.is_some() {
+            ui.request_repaint_after(Duration::from_secs(1));
+        }
         ui.set_toast_position(ToastPosition::BottomRight);
 
         let border = ui.theme().border;
@@ -2304,5 +2323,112 @@ impl App for ZjuConnectApp {
         });
 
         self.sync_and_render_modals(ui);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_app() -> (tempfile::TempDir, tokio::runtime::Runtime, ZjuConnectApp) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let manager = ProxyManager::with_config(
+            dir.path().to_path_buf(),
+            rt.handle().clone(),
+            proxy::ProxyManagerConfig::default(),
+        );
+        let ctx = AppContext {
+            runtime: rt.handle().clone(),
+            manager,
+            settings: Arc::new(UserSettingsStore::new(dir.path())),
+            pending: Arc::new(PendingConnectStore::new(dir.path())),
+            bridge: Arc::new(CpuiBridge::new()),
+            elevation_in_flight: Arc::new(AtomicBool::new(false)),
+        };
+        let app = ZjuConnectApp::new(
+            ctx,
+            None,
+            build_window_options(None),
+            Arc::new(AtomicBool::new(false)),
+        );
+        (dir, rt, app)
+    }
+
+    #[test]
+    fn connected_at_clears_when_retrying_or_reconnecting() {
+        let (_dir, _rt, mut app) = test_app();
+
+        app.handle_proxy_event(ProxyEvent::State {
+            state: ProxyState::Connected,
+            message: None,
+            awaiting: None,
+            running: true,
+            retry_attempt: 0,
+            retry_delay_ms: 0,
+        });
+        assert!(app.connected_at.is_some());
+
+        app.handle_proxy_event(ProxyEvent::State {
+            state: ProxyState::Retrying,
+            message: None,
+            awaiting: None,
+            running: true,
+            retry_attempt: 1,
+            retry_delay_ms: 1000,
+        });
+        assert!(app.connected_at.is_none());
+    }
+
+    #[test]
+    fn quit_confirm_does_not_overwrite_verification_modal() {
+        let (_dir, _rt, mut app) = test_app();
+        app.options.close_to_tray = false;
+        app.running = true;
+
+        app.handle_proxy_event(ProxyEvent::NeedInput {
+            kind: InputKind::Sms,
+            prompt: "Enter SMS code".to_string(),
+        });
+        assert!(matches!(
+            app.modal,
+            ActiveModal::Input {
+                kind: InputKind::Sms,
+                ..
+            }
+        ));
+
+        let should_close = app.close_requested(Window::MAIN);
+        assert!(!should_close);
+        assert!(app.confirming_quit);
+        assert!(app.quit_dialog_needs_sync);
+        assert!(matches!(
+            app.modal,
+            ActiveModal::Input {
+                kind: InputKind::Sms,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn cancel_verification_modal_clears_modal_and_stops_session() {
+        let (_dir, _rt, mut app) = test_app();
+        app.running = true;
+        app.reconnect_after_stop = true;
+
+        app.handle_proxy_event(ProxyEvent::NeedInput {
+            kind: InputKind::Sms,
+            prompt: "Enter SMS code".to_string(),
+        });
+        app.cancel_verification_modal();
+
+        assert_eq!(app.modal, ActiveModal::None);
+        assert!(!app.reconnect_after_stop);
+        assert!(app.stopping);
     }
 }
