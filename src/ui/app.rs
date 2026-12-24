@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use cpui::{
     App, AppControl, Appearance, Color, FileDialog, FileDialogOutcome, Font, IconName, Locale,
-    Options, Rect, Scrollbar, Style, ToastPosition, Tone, Ui, Window,
+    Options, Rect, Scrollbar, Style, Theme, ToastPosition, Tone, Ui, Window,
 };
 
 use crate::backend::browser_detect::{self, BrowserKind, DetectedBrowser};
@@ -33,9 +33,10 @@ use crate::ui::tray::{load_app_icon, TrayManager};
 
 const WINDOW_TITLE: &str = "ZJU Connect";
 const APP_ID: &str = "zju-connect-gui";
-const WINDOW_SIZE: (f32, f32) = (800.0, 580.0);
-const WINDOW_MIN_SIZE: (f32, f32) = (680.0, 520.0);
-const SIDEBAR_WIDTH: f32 = 196.0;
+const WINDOW_SIZE: (f32, f32) = (780.0, 512.0);
+const WINDOW_MIN_SIZE: (f32, f32) = (660.0, 480.0);
+const SIDEBAR_WIDTH: f32 = 192.0;
+const TITLEBAR_HEIGHT: f32 = 36.0;
 const PERSIST_DEBOUNCE: Duration = Duration::from_millis(400);
 
 const DIALOG_INPUT: &str = "zju-input-dialog";
@@ -171,14 +172,48 @@ pub struct RunOutcome {
     pub relaunched_elevated: bool,
 }
 
+/// Emerald / Teal light theme with clear canvas-vs-card surface hierarchy.
+fn build_light_theme() -> Theme {
+    let mut t = Theme::light().with_accent(Color::hex(0x0f766e));
+    t.background = Color::hex(0xf4f6f8);
+    t.surface = Color::hex(0xffffff);
+    t.muted = Color::hex(0xf1f5f9);
+    t.border = Color::hex(0xe2e8f0);
+    t.border_strong = Color::hex(0xcbd5e1);
+    t.foreground = Color::hex(0x0f172a);
+    t.muted_foreground = Color::hex(0x64748b);
+    t.success = Color::hex(0x059669);
+    t.radius_lg = 12.0;
+    t.radius = 8.0;
+    t.radius_sm = 6.0;
+    t
+}
+
+/// Emerald / Teal dark theme matching the light palette's surface hierarchy.
+fn build_dark_theme() -> Theme {
+    let mut t = Theme::dark().with_accent(Color::hex(0x14b8a6));
+    t.background = Color::hex(0x0f1419);
+    t.surface = Color::hex(0x171f27);
+    t.muted = Color::hex(0x1f2a35);
+    t.border = Color::hex(0x283542);
+    t.border_strong = Color::hex(0x364656);
+    t.success = Color::hex(0x10b981);
+    t.radius_lg = 12.0;
+    t.radius = 8.0;
+    t.radius_sm = 6.0;
+    t
+}
+
 /// Build the shared window options for initial launch and tray re-open.
 fn build_window_options(icon: Option<cpui::Bitmap>) -> Options {
     let mut options = Options::new(WINDOW_TITLE)
         .size(WINDOW_SIZE.0, WINDOW_SIZE.1)
         .min_size(WINDOW_MIN_SIZE.0, WINDOW_MIN_SIZE.1)
         .centered()
+        .decorations(false)
         .app_id(APP_ID)
         .appearance(Appearance::System)
+        .themes(build_light_theme(), build_dark_theme())
         .locale(Locale::zh_cn());
     if let Some(icon) = icon {
         options = options.icon(icon);
@@ -213,6 +248,8 @@ struct ZjuConnectApp {
     tray_tried: bool,
     waker_registered: bool,
     main_window_seen: bool,
+    pending_minimize: bool,
+    pending_close: bool,
     shutting_down: bool,
     relaunched_elevated: bool,
 
@@ -326,6 +363,8 @@ impl ZjuConnectApp {
             tray_tried: false,
             waker_registered: false,
             main_window_seen: false,
+            pending_minimize: false,
+            pending_close: false,
             shutting_down: false,
             relaunched_elevated: false,
             page: Page::Overview,
@@ -866,35 +905,77 @@ impl ZjuConnectApp {
         }
     }
 
+    fn chrome_bg(ui: &Ui<'_>) -> Color {
+        if ui.theme().is_dark() {
+            Color::hex(0x131a21)
+        } else {
+            Color::hex(0xf8fafc)
+        }
+    }
+
+    fn render_titlebar(&mut self, ui: &mut Ui<'_>) {
+        let bar_bg = Self::chrome_bg(ui);
+        let close_tooltip = if self.tray.is_some() && self.options.close_to_tray {
+            "隐藏到系统托盘"
+        } else {
+            "关闭窗口"
+        };
+
+        ui.row()
+            .w_fill()
+            .h(TITLEBAR_HEIGHT)
+            .bg(bar_bg)
+            .px(12)
+            .items_center()
+            .gap(8)
+            .drag_window()
+            .children(|ui| {
+                if let Some(icon) = &self.icon {
+                    ui.image(icon).size(18.0, 18.0).alt("ZJU Connect");
+                }
+                ui.text("ZJU Connect").text_sm().font_semibold();
+                ui.badge("aTrust").tone(Tone::Neutral);
+
+                ui.spacer();
+
+                if ui
+                    .button("最小化")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Minus)
+                    .icon_only()
+                    .tooltip("最小化")
+                    .clicked()
+                {
+                    self.pending_minimize = true;
+                }
+                if ui
+                    .button("关闭")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Close)
+                    .icon_only()
+                    .tooltip(close_tooltip)
+                    .clicked()
+                {
+                    self.pending_close = true;
+                }
+            });
+    }
+
     fn render_sidebar(&mut self, ui: &mut Ui<'_>) {
         let (status_label, status_tone) = self.status_badge();
         let mode = ProxyMode::from_options(&self.options);
         let log_count = self.logs.len();
+        let sidebar_bg = Self::chrome_bg(ui);
 
         ui.column()
             .w(SIDEBAR_WIDTH)
             .h_fill()
-            .bg_surface()
-            .p(14)
+            .bg(sidebar_bg)
+            .p(12)
             .gap(6)
             .children(|ui| {
-                // Subtle brand header (keeps the emblem understated)
-                ui.row()
-                    .w_fill()
-                    .items_center()
-                    .gap(8)
-                    .pb(8)
-                    .children(|ui| {
-                        if let Some(icon) = &self.icon {
-                            ui.image(icon).size(20.0, 20.0).alt("ZJU Connect");
-                        }
-                        ui.text("ZJU Connect").font_semibold();
-                        ui.spacer();
-                        ui.badge("aTrust").tone(Tone::Neutral);
-                    });
-
-                ui.separator();
-
                 ui.sidebar_label("导航");
                 ui.sidebar_item(&mut self.page, Page::Overview, "连接总览")
                     .icon(IconName::Zap);
@@ -916,7 +997,8 @@ impl ZjuConnectApp {
                 // Compact live status card in sidebar footer
                 ui.column()
                     .w_fill()
-                    .bg_muted()
+                    .bg_surface()
+                    .bordered()
                     .rounded_md()
                     .p(10)
                     .gap(6)
@@ -1030,7 +1112,6 @@ impl ZjuConnectApp {
             .fill()
             .scrollbar(Scrollbar::Auto)
             .gap(14)
-            .pr(4)
             .children(|ui| {
                 // Contextual error / reconnect banners
                 if self.running && !self.process_proxy_error.is_empty() {
@@ -1187,8 +1268,9 @@ impl ZjuConnectApp {
                 };
                 let tray_available = self.tray.is_some();
 
-                ui.row().w_fill().items_stretch().gap(12).children(|ui| {
+                ui.grid_cols(2).w_fill().gap(12).children(|ui| {
                     // Left card: Local Proxy Endpoints
+                    // Exact content block height: 2 * 63 + 10 = 136px
                     ui.column()
                         .w_fill()
                         .bg_surface()
@@ -1197,17 +1279,17 @@ impl ZjuConnectApp {
                         .p(16)
                         .gap(12)
                         .children(|ui| {
-                            ui.text("本地代理入口").text_sm().font_semibold();
+                            ui.row().w_fill().h(20).items_center().children(|ui| {
+                                ui.text("本地代理入口").text_sm().font_semibold();
+                            });
 
-                            // Content container fills remaining height so top of SOCKS5 and
-                            // bottom of HTTP align flush with the right card's content bounds.
-                            ui.column().fill().gap(10).children(|ui| {
+                            ui.column().w_fill().gap(10).children(|ui| {
                                 ui.row()
-                                    .fill()
+                                    .w_fill()
+                                    .h(63)
                                     .bg_muted()
                                     .rounded_md()
                                     .px(12)
-                                    .py(10)
                                     .items_center()
                                     .justify_between()
                                     .gap(8)
@@ -1235,11 +1317,11 @@ impl ZjuConnectApp {
                                     });
 
                                 ui.row()
-                                    .fill()
+                                    .w_fill()
+                                    .h(63)
                                     .bg_muted()
                                     .rounded_md()
                                     .px(12)
-                                    .py(10)
                                     .items_center()
                                     .justify_between()
                                     .gap(8)
@@ -1269,6 +1351,7 @@ impl ZjuConnectApp {
                         });
 
                     // Right card: Active Config Summary + Close-to-tray quick toggle
+                    // Exact content block height: 4 * 28 + 3 * 8 = 136px
                     ui.column()
                         .w_fill()
                         .bg_surface()
@@ -1277,12 +1360,14 @@ impl ZjuConnectApp {
                         .p(16)
                         .gap(12)
                         .children(|ui| {
-                            ui.text("当前配置摘要").text_sm().font_semibold();
+                            ui.row().w_fill().h(20).items_center().children(|ui| {
+                                ui.text("当前配置摘要").text_sm().font_semibold();
+                            });
 
-                            // Content container distributes rows from exact top to exact bottom
-                            ui.column().fill().justify_between().gap(8).children(|ui| {
+                            ui.column().w_fill().gap(8).children(|ui| {
                                 ui.row()
                                     .w_fill()
+                                    .h(28)
                                     .items_center()
                                     .justify_between()
                                     .gap(8)
@@ -1298,6 +1383,7 @@ impl ZjuConnectApp {
 
                                 ui.row()
                                     .w_fill()
+                                    .h(28)
                                     .items_center()
                                     .justify_between()
                                     .gap(8)
@@ -1308,6 +1394,7 @@ impl ZjuConnectApp {
 
                                 ui.row()
                                     .w_fill()
+                                    .h(28)
                                     .items_center()
                                     .justify_between()
                                     .gap(8)
@@ -1318,6 +1405,7 @@ impl ZjuConnectApp {
 
                                 ui.row()
                                     .w_fill()
+                                    .h(28)
                                     .items_center()
                                     .justify_between()
                                     .gap(8)
@@ -2132,6 +2220,15 @@ impl App for ZjuConnectApp {
             }
         }
 
+        if self.pending_minimize {
+            self.pending_minimize = false;
+            app.minimize_window(Window::MAIN);
+        }
+        if self.pending_close {
+            self.pending_close = false;
+            app.request_close(Window::MAIN);
+        }
+
         self.process_notifications(app);
 
         if let Some(tray) = self.tray.as_mut() {
@@ -2179,20 +2276,25 @@ impl App for ZjuConnectApp {
         ui.set_toast_position(ToastPosition::BottomRight);
 
         let border = ui.theme().border;
-        ui.row().fill().children(|ui| {
-            self.render_sidebar(ui);
-            ui.column().w(1).h_fill().bg(border).children(|_| {});
+        ui.column().fill().bordered().children(|ui| {
+            self.render_titlebar(ui);
+            ui.row().w_fill().h(1).bg(border).children(|_| {});
 
-            ui.column()
-                .fill()
-                .p(20)
-                .gap(14)
-                .children(|ui| match self.page {
-                    Page::Overview => self.render_overview_page(ui),
-                    Page::Account => self.render_account_page(ui),
-                    Page::Eip => self.render_eip_page(ui),
-                    Page::Logs => self.render_logs_page(ui),
-                });
+            ui.row().fill().children(|ui| {
+                self.render_sidebar(ui);
+                ui.column().w(1).h_fill().bg(border).children(|_| {});
+
+                ui.column()
+                    .fill()
+                    .p(20)
+                    .gap(14)
+                    .children(|ui| match self.page {
+                        Page::Overview => self.render_overview_page(ui),
+                        Page::Account => self.render_account_page(ui),
+                        Page::Eip => self.render_eip_page(ui),
+                        Page::Logs => self.render_logs_page(ui),
+                    });
+            });
         });
 
         self.sync_and_render_modals(ui);

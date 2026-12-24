@@ -97,3 +97,16 @@ impl TrayManager {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_app_icon_decodes_cleanly() {
+        assert!(
+            load_app_icon().is_some(),
+            "assets/gemini.png must decode into a valid RGBA cpui::Bitmap"
+        );
+    }
+}
