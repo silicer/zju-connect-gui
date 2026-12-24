@@ -6,11 +6,14 @@ this repository.
 ## Repo at a glance
 
 - Language: Rust (edition 2021, stable toolchain pinned by `rust-toolchain.toml`).
-- UI: Web frontend served by axum on localhost (Alpine.js + Pico.css + SSE).
-- Async: tokio multi-thread runtime; child supervision lives in
-  `src/backend/proxy/manager.rs`.
-- Frontend libraries (Alpine.js, Pico.css) are embedded via `include_str!`
-  in `src/web/assets.rs` at compile time — no CDN dependency at runtime.
+- UI: Native CPU-rendered immediate-mode desktop GUI built with `cpui` (`0.4`)
+  and `cpui-desktop` (`0.4` system tray) — no GPU context, no webview, no local
+  HTTP server.
+- Async: tokio multi-thread runtime runs in the background while `cpui::run`
+  owns the main thread; child supervision lives in `src/backend/proxy/manager.rs`.
+- Image decoding: `image` (PNG-only) is an unconditional dependency across all
+  platforms (including macOS) for decoding `assets/gemini.png` and graphical
+  captcha PNGs into `cpui::Bitmap`.
 
 ## Hard rules
 
@@ -88,15 +91,15 @@ src/
     paths.rs                   resolve_app_dir() = parent of current_exe (the
                                read-only install dir: bundled binaries, captcha
                                PNG, child cwd); resolve_data_dir() = per-user
-                               writable state (settings, pending marker, port
-                               file, instance lock)
+                               writable state (settings, pending marker,
+                               instance lock)
     external_links.rs          open_eip (opens the EIP portal in the
                                configured browser — new window by default,
                                OS default handler when unset; never touches
                                the browser's proxy settings) + EIP_URL
     browser_detect.rs          installed-browser detection (Windows registry
                                StartMenuInternet + known paths, unix PATH
-                               scan) + native file-picker dialog (PowerShell
+                               scan) + native file-picker fallback (PowerShell
                                / zenity / kdialog / yad / osascript)
     proxy/                     supervisor + helpers
       manager.rs               ProxyManager, supervise_child task,
@@ -129,38 +132,31 @@ src/
                                wait_for_process_exit, escape_arg,
                                init_console_for_signaling,
                                acquire_single_instance, SingleInstanceGuard
-  web/                         HTTP server + SSE bridge
-    server.rs                  axum router, port selection (try-last, then
-                               OS-assigned), session-cookie auth middleware,
-                               BootstrapIssuer (one-time codes), SSE endpoint
-                               with BroadcastStream
-    handlers.rs                REST handlers: /api/settings, /api/start,
-                               /api/stop, /api/submit-input, /api/elevate,
-                               /api/status, /api/browsers,
-                               /api/select-browser-file, /api/open-eip,
-                               /api/quit
-    bridge.rs                  WebUiBridge: implements UiBridge trait, converts
-                               ProxyEvent → SseEvent → broadcast send
-    assets.rs                  include_str!-embedded frontend files
-  tray.rs + tray/              Linux ksni impl, Windows tray-icon impl;
-                               left-click opens browser, menu has 打开网页 + 退出.
-                               macOS ships no tray implementation (the tray
-                               libraries want the main thread); `tray::unsupported_impl`
-                               returns TrayError::Build so startup degrades
-                               instead of panicking
-  main.rs                      console init, single-instance lock acquire,
-                               argv parse, web server start, tray init,
-                               elevation flow, graceful shutdown (tray menu,
-                               POST /api/quit, or SIGINT/SIGTERM)
-web/
-  index.html                   Alpine.js SPA: settings tab, logs tab, captcha
-                               modal (click-to-mark), input modal, start/stop
-                               buttons, status pill, SSE event handlers
-  static/
-    alpine.min.js              Alpine.js 3.14.1
-    pico.min.css               Pico.css v2
+  ui/                          cpui + cpui-desktop native desktop frontend
+    mod.rs                     module exports
+    app.rs                     ZjuConnectApp (cpui::App): settings/logs tabs,
+                               debounced auto-save, modals, quit confirmation,
+                               dual-fallback browser file picker, tray lifecycle
+    bridge.rs                  CpuiBridge (UiBridge): bounded log buffer +
+                               lossless control queue + cpui::Waker wakeup
+    captcha.rs                 base64 PNG decode to cpui::Bitmap, normalized
+                               click mapping, JSON stdin payload formatting
+    linux_display.rs           Linux root (sudo) display env recovery (called
+                               single-threaded before Tokio starts) and CJK
+                               font fallbacks (including legacy glibc 2.24)
+    tray.rs                    cpui-desktop Tray wrapper (created on UI thread,
+                               dynamic tooltip and menu, graceful degradation)
+  main.rs                      console init, Linux root display env recovery,
+                               single-instance lock acquire, stale core cleanup,
+                               background tokio runtime + ProxyManager,
+                               elevation resume, main-thread cpui::run,
+                               guaranteed graceful shutdown
 tests/
   proxy_manager.rs             integration tests with shell-script mock binary
+scripts/
+  build_linux_legacy.sh        cargo-zigbuild build for aarch64 glibc <= 2.24
+                               with GLIBC symbol & DT_NEEDED whitelist checks
+  build_linux_appimage.sh      AppImage packaging (fail-closed on linuxdeploy)
 ```
 
 ## The zju-connect core
@@ -187,71 +183,49 @@ source** by `build-packages.yml`, not downloaded — the SCMCC gateway needs the
 - `-login-mode` is always passed explicitly (`browser` by default, `device` when
   the UI's 客户端模式 box is ticked). Passing nothing would let the core's `auto`
   heuristic choose an identity the user did not ask for.
-- Linux asserts the result is statically linked; macOS cannot (every Mach-O
-  binary links libSystem), and Windows is not asserted at all.
+- Linux asserts the `zju-connect` core is statically linked; macOS cannot (every
+  Mach-O binary links libSystem), and Windows is not asserted at all.
+
+## Linux builds and the `legacy` (ARM64 glibc 2.24) target
+
+`cpui`'s windowing stack (`winit` / `softbuffer`) loads `libX11`, `libwayland-client`,
+and `libxkbcommon` via `dlopen` at runtime, so the GUI cannot be shipped as a
+fully static `musl` binary.
+
+- Standard Linux builds target `x86_64-unknown-linux-gnu` and
+  `aarch64-unknown-linux-gnu`, and CI verifies that `DT_NEEDED` contains only
+  base glibc/gcc libraries (`libc.so.6`, `libm.so.6`, `libdl.so.2`,
+  `libpthread.so.0`, `librt.so.1`, `libgcc_s.so.1`, `ld-linux-*.so.*`).
+- The **`legacy`** target (`scripts/build_linux_legacy.sh`) builds
+  `aarch64-unknown-linux-gnu.2.24` with `cargo-zigbuild` + Zig `0.13.0`,
+  asserting both that every required `GLIBC_*` symbol version is `<= 2.24` and
+  that `DT_NEEDED` stays inside the minimal base whitelist.
+- On non-elevated Linux desktops where `xdg-desktop-portal` is absent (common
+  on older `glibc 2.24` X11 systems), `cpui::FileDialog` returns `Unavailable`
+  and the UI automatically falls back to `browser_detect::pick_browser_file_dialog()`.
+  Elevated launches always go straight to `browser_detect::pick_browser_file_dialog()`
+  to preserve Unix `deescalate()`.
 
 ## Adding a new launch_options field
 
 1. Add the field to `LaunchOptions` in `src/backend/launch_options.rs`.
 2. If it has a default, add a `DEFAULT_*` constant and seed it in
    `normalize_launch_options`.
-3. If it's user-tunable, expose it in `web/index.html` as a field in the
-   Alpine.js `settings` data object and add a UI control in the settings tab.
-4. The frontend sends settings to `POST /api/settings` which calls
-   `LaunchOptions::normalize_and_validate`, so no additional Rust wiring is
-   needed for simple fields.
-5. Update `build_args` if it should reach the CLI.
-6. Add a unit test in `launch_options.rs` if the value goes through validation
+3. If it's user-tunable, add the control in `ZjuConnectApp::render_settings_tab`
+   in `src/ui/app.rs` and call `self.mark_dirty(...)` (text inputs) or
+   `self.persist_now(...)` (toggles/selects) on change.
+4. Update `build_args` (or `write_private_config` for secrets) if it should reach
+   the CLI.
+5. Add a unit test in `launch_options.rs` if the value goes through validation
    or normalization.
 
 ## Adding a backend → UI event
 
 1. Extend `ProxyEvent` in `src/backend/proxy/manager.rs`.
 2. Emit it from the appropriate manager state transition.
-3. Add the variant mapping in `SseEvent::from_proxy_event` in
-   `src/web/bridge.rs`.
-4. Handle the SSE event type in the Alpine.js `connectSse()` function in
-   `web/index.html`.
-
-## API reference
-
-| Method | Path | Purpose |
-|--------|------|---------|
-| GET | `/api/settings` | Load current settings |
-| POST | `/api/settings` | Save settings (partial merge) |
-| POST | `/api/start` | Start proxy; returns 412 if elevation needed |
-| POST | `/api/stop` | Stop proxy |
-| POST | `/api/submit-input` | Submit SMS/callback input or captcha coordinates (`value` + optional `kind`) |
-| POST | `/api/elevate` | Trigger elevation flow (Windows only; no-op signal on other OSes) |
-| GET | `/api/status` | Snapshot of current proxy state |
-| GET | `/api/browsers` | List locally installed browsers (name/path/chrome-firefox kind) |
-| POST | `/api/select-browser-file` | Open a native file-picker dialog; returns `{path}` or `{path: null}` on cancel; 409 while a dialog is already open |
-| POST | `/api/open-eip` | Open the EIP portal in the browser; an optional `{options}` body (the UI's live settings) overrides the settings store, so a freshly picked browser applies without reconnecting; no session required |
-| POST | `/api/auth/exchange` | Redeem a one-time bootstrap code for the HttpOnly session cookie; **outside** the auth layer (it is how you get auth); 403 on bad Host/Origin or a spent code |
-| POST | `/api/quit` | Graceful shutdown; the only way out on platforms without a tray |
-| GET | `/api/events` | SSE stream: log, state, need_input, need_captcha, proxy_error, **resync** |
-| GET | `/` | Serve index.html |
-| GET | `/static/{path}` | Serve embedded static files |
-
-Auth: every `/api/*` route requires the per-launch session. The credential is an
-`HttpOnly; SameSite=Strict; Path=/api` cookie, so page scripts cannot read it and it
-never enters `localStorage`, the address bar, or browser history.
-
-Bootstrap: the app opens `http://localhost:{port}/?code=<one-time code>`. The page
-POSTs that code to `/api/auth/exchange` (the only route outside the auth layer, since
-it is how a client obtains auth), which sets the cookie and answers with
-`Cache-Control: no-store`. Codes are single-use, expire after 60 s, and at most 64 are
-live at once, so a URL captured from `/proc/<pid>/cmdline`, history, or a
-session-restore file is worth one wasted request.
-
-Scripted/CLI callers may still pass the per-launch token in the `X-Auth-Token`
-header; `?token=` is accepted **only** on `GET /api/events` (EventSource cannot set
-headers), so a leaked `?token=` URL cannot drive state-changing requests. The token is
-regenerated each launch and never persisted.
-
-The server rejects requests whose `Host` header is not `localhost:{port}` /
-`127.0.0.1:{port}` (case-insensitive, DNS-rebinding protection) and cross-origin
-`Origin` values, on both the API and the exchange route.
+3. Handle the variant in `ZjuConnectApp::handle_proxy_event` in `src/ui/app.rs`
+   (and in `CpuiBridge::push_notification` in `src/ui/bridge.rs` if it should
+   raise the window when closed to tray).
 
 ## Verification gates (run before committing)
 

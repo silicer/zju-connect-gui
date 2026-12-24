@@ -529,7 +529,7 @@ pub fn acquire_single_instance(
 const ACTIVATE_EVENT_NAME: &str = "Local\\zju-connect-gui-activate-event";
 
 /// Listens for activation notifications from a second instance of
-/// `zju-connect-gui` so double-clicking while already running opens the web UI.
+/// `zju-connect-gui` so double-clicking while already running brings the main window forward.
 pub struct InstanceActivationListener {
     activate_event: HANDLE,
     stop_event: HANDLE,

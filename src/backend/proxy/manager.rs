@@ -68,8 +68,8 @@ pub fn cleanup_stale_child_configs(app_dir: &Path) {
     }
 }
 
-/// Events the proxy manager emits to the UI side. The UI converts these into Slint
-/// model updates / dialog spawns / status messages.
+/// Events the proxy manager emits to the UI side. The UI converts these into
+/// state updates, dialog prompts, and status messages.
 #[derive(Debug, Clone)]
 pub enum ProxyEvent {
     Log(String),
@@ -139,7 +139,7 @@ impl InputKind {
     }
 }
 
-/// Bridge from manager → UI. Implementations forward events onto the Slint event loop.
+/// Bridge from manager → UI. Implementations forward events onto the UI event loop.
 pub trait UiBridge: Send + Sync + 'static {
     fn emit_event(&self, event: ProxyEvent);
     fn show_window(&self);

@@ -193,7 +193,7 @@ const ACTIVATE_SOCKET_FILE: &str = "instance.sock";
 const MAX_UNIX_SOCKET_PATH_BYTES: usize = 96;
 
 /// Listens on `{data_dir}/instance.sock` for second-instance activation
-/// signals so double-clicking while already running opens the web UI.
+/// signals so double-clicking while already running brings the main window forward.
 pub struct InstanceActivationListener {
     sock_path: PathBuf,
     task: Option<tokio::task::JoinHandle<()>>,

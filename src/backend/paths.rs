@@ -13,7 +13,7 @@ pub fn resolve_app_dir() -> io::Result<PathBuf> {
 }
 
 /// Resolve the per-user data/config directory for mutable state
-/// (`gui_settings.json`, pending-connect marker, `web_port.txt`, `instance.lock`).
+/// (`gui_settings.json`, pending-connect marker, `instance.lock`).
 ///
 /// Keeping user state outside `resolve_app_dir()` avoids writing plaintext
 /// credentials into a shared or portable install folder, while falling back to

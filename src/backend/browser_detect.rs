@@ -7,12 +7,10 @@
 //!    a dropdown of installed browsers instead of asking the user to paste a
 //!    full path.
 //! 2. [`pick_browser_file_dialog`] opens a **native** file-picker dialog from
-//!    the backend process. This cannot be delegated to the web UI: browsers
-//!    deliberately hide real filesystem paths (`C:\fakepath\...`), while the
-//!    backend needs the absolute executable path to persist and later spawn.
-//!    Each platform uses its stock tooling (PowerShell + WinForms on Windows,
-//!    zenity/kdialog/yad on Linux, osascript on macOS) so no extra crate
-//!    dependency is required.
+//!    the backend process (used as the elevated fallback and when desktop
+//!    portals are unavailable). Each platform uses its stock tooling (PowerShell
+//!    + WinForms on Windows, zenity/kdialog/yad on Linux, osascript on macOS) so
+//!      no extra crate dependency is required.
 
 use std::collections::HashSet;
 use std::path::PathBuf;

@@ -36,33 +36,44 @@ env:
   ZJU_CONNECT_GO_VERSION: "${{ vars.ZJU_CONNECT_GO_VERSION || '1.25.6' }}"
 
 jobs:
-  # ── Linux (x86_64 native + arm64 native) — static musl ──────────────
-  # Fully static musl binaries: no glibc version dependency, so one
-  # artifact runs on any Linux (musl libc is linked in, not loaded).
-  # rustup's `rust-std` for `*-linux-musl` ships a self-contained musl
-  # `libc.a` plus the crt objects, and each runner already has a native
-  # `cc`, so no musl cross toolchain is required.
+  # ── Linux (x86_64 + arm64 + arm64-legacy glibc 2.24) — gnu ──────────
+  # Dynamic linking against only the base glibc/gcc runtime (libc, libm,
+  # libdl, libpthread, librt, libgcc_s, ld-linux). Display & desktop
+  # libraries (X11/Wayland/xkbcommon) are loaded at run time via dlopen by
+  # cpui's windowing stack, which is incompatible with static musl.
   #
-  # Static linking is compatible with the per-process proxy: it is
-  # implemented in-process (aya loads the eBPF object embedded in the
-  # binary, and the SOCKS5 relay is plain tokio sockets), so nothing is
-  # `dlopen`ed at run time. `zju-connect` is unaffected either: it is built
-  # from source as a static Go binary and spawned as a child process.
+  # The `legacy` matrix entry cross-compiles with cargo-zigbuild targeting
+  # `aarch64-unknown-linux-gnu.2.24` and asserts both GLIBC <= 2.24 and the
+  # minimal DT_NEEDED whitelist. `zju-connect` remains a static CGO_ENABLED=0
+  # Go binary spawned as a child process.
   build-linux:
-    name: Linux (${{ matrix.target }})
+    name: Linux (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-musl
+          - label: x86_64
+            target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
             arch: x86_64
             goarch: amd64
-          - target: aarch64-unknown-linux-musl
+            artifact_name: zju-connect-gui-linux-x86_64.tar.gz
+            legacy: false
+          - label: arm64
+            target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             arch: arm64
             goarch: arm64
+            artifact_name: zju-connect-gui-linux-arm64.tar.gz
+            legacy: false
+          - label: arm64-legacy (glibc 2.24)
+            target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04
+            arch: arm64
+            goarch: arm64
+            artifact_name: zju-connect-gui-linux-arm64-legacy.tar.gz
+            legacy: true
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -78,7 +89,7 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.target }}-${{ matrix.legacy }}
 
       # The zju-connect core is compiled here too (see "Build zju-connect core"),
       # so the runner needs a Go toolchain. Pinned: the core's go.mod requires
@@ -132,7 +143,38 @@ jobs:
           echo "bpf-linker: $("$HOME/.local/bin/bpf-linker" --version)"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
+      - name: Install Zig + cargo-zigbuild (legacy glibc 2.24)
+        if: matrix.legacy
+        env:
+          ZIG_VERSION: "0.13.0"
+          ZIG_SHA256_X86_64: d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea
+          ZIG_SHA256_AARCH64: 041ac42323837eb5624068acd8b00cd5777dac4cf91179e8dad7a7e90dd0c556
+        run: |
+          set -euo pipefail
+          ARCH=$(uname -m)
+          case "$ARCH" in
+            x86_64)  EXPECTED="$ZIG_SHA256_X86_64" ;;
+            aarch64) EXPECTED="$ZIG_SHA256_AARCH64" ;;
+            *) echo "::error::no pinned zig checksum for $ARCH"; exit 1 ;;
+          esac
+          ASSET="zig-linux-${ARCH}-${ZIG_VERSION}.tar.xz"
+          curl -fsSL -o "/tmp/${ASSET}" \
+            "https://ziglang.org/download/${ZIG_VERSION}/${ASSET}"
+          echo "${EXPECTED}  /tmp/${ASSET}" | sha256sum -c -
+          mkdir -p "$HOME/.local/zig"
+          tar -xf "/tmp/${ASSET}" -C "$HOME/.local/zig" --strip-components=1
+          echo "$HOME/.local/zig" >> "$GITHUB_PATH"
+          cargo install --locked cargo-zigbuild --version 0.20.1
+
+      - name: Build legacy binary (glibc <= 2.24)
+        if: matrix.legacy
+        env:
+          ZJU_PERPROC_REQUIRE_EBPF: "1"
+          ZJU_PERPROC_EBPF_TOOLCHAIN: ${{ env.EBPF_NIGHTLY }}
+        run: bash scripts/build_linux_legacy.sh
+
       - name: cargo build --release
+        if: ${{ !matrix.legacy }}
         # REQUIRE_EBPF makes a missing eBPF object a hard error: without it the
         # build.rs fallback would happily ship a Linux package whose per-process
         # proxy silently does nothing. EBPF_TOOLCHAIN points build.rs at the pinned
@@ -142,28 +184,33 @@ jobs:
           ZJU_PERPROC_EBPF_TOOLCHAIN: ${{ env.EBPF_NIGHTLY }}
         run: cargo build --release --target ${{ matrix.target }}
 
-      # A static musl binary must have no PT_INTERP program header (else it
-      # needs a loader at run time) and no NEEDED entries. Static-PIE keeps
-      # a dynamic section for its own relocations, so checking for the
-      # interpreter alone is not enough.
-      - name: Verify static linkage
+      # Verify non-legacy Linux binaries only link against base glibc/gcc libs;
+      # X11/Wayland/xkbcommon must remain dlopen-loaded at runtime.
+      - name: Verify minimal dynamic linkage
+        if: ${{ !matrix.legacy }}
         run: |
           set -euo pipefail
           BIN=target/${{ matrix.target }}/release/${{ env.APP_NAME }}
           test -x "$BIN" || { echo "::error::binary missing: $BIN"; exit 1; }
           file "$BIN"
-          phdrs=$(readelf -l "$BIN")
-          if grep -q INTERP <<< "$phdrs"; then
-            echo "::error::${{ env.APP_NAME }} is dynamically linked (has PT_INTERP)"
+          needed=$(readelf -d "$BIN" | awk '/\(NEEDED\)/ { gsub(/^.*\[|\].*$/, "", $0); print $0 }')
+          if [[ -z "$needed" ]]; then
+            echo "::error::could not read DT_NEEDED entries from $BIN"
             exit 1
           fi
-          dyn=$(readelf -d "$BIN")
-          if grep -q NEEDED <<< "$dyn"; then
-            echo "::error::${{ env.APP_NAME }} has dynamic library dependencies"
-            grep NEEDED <<< "$dyn"
-            exit 1
-          fi
-          echo "OK: ${{ env.APP_NAME }} is statically linked"
+          while IFS= read -r lib; do
+            [[ -z "$lib" ]] && continue
+            case "$lib" in
+              libc.so.6|libm.so.6|libdl.so.2|libpthread.so.0|librt.so.1|libgcc_s.so.1|ld-linux-x86-64.so.2|ld-linux-aarch64.so.1)
+                ;;
+              *)
+                echo "::error::${{ env.APP_NAME }} has unexpected dynamic dependency: $lib"
+                exit 1
+                ;;
+            esac
+          done <<< "$needed"
+          echo "OK: ${{ env.APP_NAME }} only links against base glibc/gcc libraries"
+          echo "$needed"
 
       - name: Build zju-connect core
         # Built from source, not downloaded: the SCMCC gateway needs the
@@ -214,8 +261,8 @@ jobs:
           cp target/${{ matrix.target }}/release/${{ env.APP_NAME }} dist/
           install -m 0755 core/zju-connect dist/bin/zju-connect
 
-          tar -czf ${{ env.APP_NAME }}-linux-${{ matrix.arch }}-musl.tar.gz -C dist .
-          ls -lh ${{ env.APP_NAME }}-linux-${{ matrix.arch }}-musl.tar.gz
+          tar -czf ${{ matrix.artifact_name }} -C dist .
+          ls -lh ${{ matrix.artifact_name }}
 
       # `archive: false` uploads the tarball as-is rather than zipping it again.
       # That is also a correctness matter: a zipped artifact loses file modes,
@@ -227,7 +274,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          path: ${{ env.APP_NAME }}-linux-${{ matrix.arch }}-musl.tar.gz
+          path: ${{ matrix.artifact_name }}
           archive: false
           if-no-files-found: error
 

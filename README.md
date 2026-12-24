@@ -1,10 +1,11 @@
 # ZJU Connect GUI
 
 Native desktop wrapper for the [`zju-connect`](https://github.com/Mythologyli/zju-connect) CLI,
-built in Rust with a web frontend (axum + Alpine.js + Pico.css).
+built in Rust with [`cpui`](https://crates.io/crates/cpui) (a lightweight, CPU-rendered
+immediate-mode GUI) and `cpui-desktop` (system tray).
 
-The app runs a local HTTP server, opens your browser to manage the connection, and stays in the
-system tray. No Electron, no Wails — just a small Rust binary and a browser tab.
+No Electron, no Wails, no GPU context, and no local HTTP server — just a single native Rust
+binary with a system tray icon.
 
 ## Building
 
@@ -26,19 +27,38 @@ MSVC linker). The project uses the `x86_64-pc-windows-gnullvm` toolchain as a wo
 requires MinGW-w64 installed. See `.cargo/config.toml` for linker configuration. macOS and Linux
 builds are unaffected.
 
-### Static musl release builds (Linux)
+### Linux builds (`gnu` + `legacy` ARM64 glibc 2.24)
 
-The official Linux artifacts are built as fully static musl binaries, so they run on any
-distribution regardless of its glibc version:
+Because `cpui`'s windowing stack loads X11 / Wayland / xkbcommon dynamically via `dlopen` at
+runtime, the Linux GUI binaries target `*-unknown-linux-gnu` rather than static `musl`, while
+still keeping `DT_NEEDED` restricted to base glibc/gcc libraries (`libc.so.6`, `libm.so.6`,
+`libdl.so.2`, `libpthread.so.0`, `librt.so.1`, `libgcc_s.so.1`, `ld-linux-*.so.*`).
+
+For older **ARM64 Linux (`glibc 2.24`)** environments, use the `legacy` build script (requires
+Zig `0.13.x` and `cargo-zigbuild`):
 
 ```sh
-cargo build --release --target x86_64-unknown-linux-musl
+bash scripts/build_linux_legacy.sh
+# → target/aarch64-unknown-linux-gnu/release/zju-connect-gui
 ```
 
-Nothing is `dlopen`ed at run time: the per-process proxy is implemented in-process (aya
-loads the eBPF object embedded in the binary, and the SOCKS5 relay is plain tokio
-sockets), and the `zju-connect` core is spawned as a child process. A fully static binary
-therefore works.
+The script compiles with `cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.24`,
+verifies that all required `GLIBC_*` symbol versions are `<= 2.24`, and asserts the minimal
+`DT_NEEDED` whitelist. The `zju-connect` core itself remains a statically linked `CGO_ENABLED=0`
+Go binary.
+
+### Running as root on Linux (TUN / eBPF per-process proxy)
+
+When running with `sudo`, preserve display environment variables so the GUI window can connect
+to your Wayland or X11 session:
+
+```sh
+sudo -E ./zju-connect-gui
+```
+
+If started via plain `sudo` without `WAYLAND_DISPLAY`/`DISPLAY`, the app attempts to recover
+them safely from `/run/user/<SUDO_UID>` and `/tmp/.X11-unix/`. Under X11, if access is still
+denied, grant root local display access in your user terminal first: `xhost +SI:localuser:root`.
 
 ### Windows release builds
 
@@ -48,6 +68,7 @@ Windows 10+, but `vcruntime140.dll` ships with the VC++ Redistributable — so t
 `.exe` runs on a stock Windows install with no prerequisites. The per-process proxy
 additionally needs the bundled `windivert/` directory next to it (and admin rights, for
 the WinDivert driver).
+
 ### Cross-compile from Linux to Windows
 
 ```sh
@@ -80,9 +101,17 @@ ALLOW_UNVERIFIED_LINUXDEPLOY=1 bash scripts/build_linux_appimage.sh
 ## Release packages
 
 `build-packages.yml` publishes one archive per platform (`.tar.gz` for Linux and
-macOS, `.zip` for Windows). Every one of them unpacks to the same shape, with the
-GUI at the root and the `zju-connect` core in `bin/` — the exact relative path the
-GUI launches, so extracting the archive is all the setup there is:
+macOS, `.zip` for Windows):
+
+- `zju-connect-gui-linux-x86_64.tar.gz`
+- `zju-connect-gui-linux-arm64.tar.gz`
+- `zju-connect-gui-linux-arm64-legacy.tar.gz` (`glibc <= 2.24`)
+- `zju-connect-gui-macos-arm64.tar.gz`
+- `zju-connect-gui-windows-x86_64` / `zju-connect-gui-windows-arm64`
+
+Every archive unpacks to the same shape, with the GUI at the root and the
+`zju-connect` core in `bin/` — the exact relative path the GUI launches, so
+extracting the archive is all the setup there is:
 
 ```
 zju-connect-gui          # zju-connect-gui.exe on Windows
@@ -111,36 +140,32 @@ Windows arm64 has no `windivert/` — upstream publishes no ARM64 driver, and th
 packet layer is compiled out there (the UI says so instead of offering a switch
 that cannot work).
 
-The archives contain only the binaries plus the WinDivert driver; everything else
-is linked into them statically.
-
 ## Layout
 
 ```
 src/
   backend/                   platform-agnostic core: launch options, settings
-                             store, pending-connect store, relaunch args, paths,
-                             external links (open EIP), proxy/ supervisor, and
-                             platform/ (windows elevation + console signaling,
-                             unix stubs)
-  web/                       HTTP server + frontend
-    server.rs                axum router, port selection, SSE endpoint
-    handlers.rs              REST API: start/stop, settings, status, elevate
-    bridge.rs                WebUiBridge: ProxyEvent → SSE broadcast channel
-    assets.rs                embedded frontend assets (Pico.css, Alpine.js)
-  tray.rs + tray/            system tray (ksni on Linux, tray-icon on Windows/macOS);
-                             left-click opens browser, menu has show + quit
+                             store, pending-connect store, fs_util, digest,
+                             relaunch args, paths, external links (open EIP),
+                             browser detection + file-picker fallback, proxy/
+                             supervisor, and platform/ (windows elevation +
+                             console signaling, unix impl)
+  ui/                        cpui + cpui-desktop native frontend
+    mod.rs                   module exports
+    app.rs                   ZjuConnectApp: settings/logs tabs, modals, auto-save
+    bridge.rs                CpuiBridge: bounded logs + lossless control queue
+    captcha.rs               PNG decode to cpui::Bitmap & normalized click mapping
+    linux_display.rs         Linux root display env recovery & CJK font fallbacks
+    tray.rs                  cpui-desktop Tray wrapper (tooltip, dynamic menu)
   main.rs                    entrypoint: single-instance lock, ProxyManager init,
-                             web server + tray start, elevation flow, graceful shutdown
-  lib.rs                     re-exports backend module for tests
-web/
-  index.html                 Alpine.js SPA: settings, logs, captcha/input modals
-  static/                    frontend libraries (embedded at compile time)
+                             background tokio runtime, main-thread cpui::run,
+                             graceful shutdown
+  lib.rs                     re-exports backend and ui modules for tests
 tests/
   proxy_manager.rs           integration tests (real shell-script mock binary)
 assets/                      icons (gemini.png, gemini.ico, gemini.svg)
 packaging/linux/             .desktop file + AppImage AppRun launcher
-scripts/                     build_linux_appimage.sh
+scripts/                     build_linux_legacy.sh + build_linux_appimage.sh
 .github/workflows/           ci.yml + build-packages.yml
 ```
 
@@ -151,31 +176,32 @@ scripts/                     build_linux_appimage.sh
 - On Windows, `src/backend/platform/windows_impl.rs` allocates a hidden console
   at startup so `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child_pid)` can
   deliver graceful shutdown to the child without a console window flashing.
-  When TUN mode is requested from a non-elevated process, the app calls
-  `ShellExecuteW("runas")` to relaunch itself elevated, then quits; the
-  elevated copy waits for the un-elevated parent's pid to exit, reads the
+  When TUN mode or per-process proxying is requested from a non-elevated process,
+  the app calls `ShellExecuteW("runas")` to relaunch itself elevated, then quits;
+  the elevated copy waits for the un-elevated parent's pid to exit, reads the
   pending-connect marker, and resumes the connection automatically.
-- The web server binds to `127.0.0.1` on a high port (tries last-used port from
-  `web_port.txt`, falls back to OS-assigned random). The port is written to
-  `web_port.txt` in the app directory for persistence across restarts.
-- Real-time updates flow over SSE (`GET /api/events`). Backend events from
-  `ProxyManager` are converted to JSON by `WebUiBridge` and broadcast via
-  `tokio::sync::broadcast`, then streamed to the browser.
-- The tray icon lives in `src/tray/`, split by platform: Linux uses `ksni`
-  (StatusNotifierItem over zbus), while Windows and macOS use `tray-icon`
-  with a Win32 message pump on a dedicated thread. Tray creation is
-  best-effort — on unsupported desktops the app starts without a tray (warning logged).
+- `cpui::run` runs on the main thread while a multi-thread `tokio` runtime drives
+  `ProxyManager`, single-instance activation listening, OS termination signals,
+  browser detection, and elevation handoff.
+- Backend events cross threads via `CpuiBridge` (`src/ui/bridge.rs`), which keeps
+  a bounded 1,000-line log buffer separately from a lossless control-event queue
+  and wakes `App::update` through `cpui::Waker`. Events emitted before frame 1
+  (e.g. during post-elevation resume) are retained and drained on startup.
+- The system tray is provided by `cpui-desktop` (`src/ui/tray.rs`). It shows a
+  dynamic status tooltip and a context menu (`显示主窗口` / `立即连接` or `断开连接`
+  / `打开 EIP` / `退出`). Closing the main window hides to the tray when a tray
+  icon is available (or exits directly when unavailable). Receiving an SMS or
+  captcha prompt, or launching a second instance, automatically brings the main
+  window back.
 - Single-instance enforcement runs at startup
   (`platform::acquire_single_instance` in `src/main.rs`). Unix uses
-  `flock(LOCK_EX|LOCK_NB)` on `app_dir/instance.lock`; Windows uses a
-  `Local\` named mutex. A second launch logs and exits cleanly with status 0.
-- The web UI is protected by a per-launch random token: the app opens
-  `http://localhost:{port}/?token=...`, the page sends it as the
-  `X-Auth-Token` header (SSE passes `?token=`), and the server validates the
-  `Host` header against `localhost`/`127.0.0.1` to blunt DNS-rebinding and
-  local-process attacks on the (possibly elevated) API.
-- Closing the browser tab does NOT stop the background process. Quit only via
-  the tray menu or Ctrl+C in the terminal.
+  `flock(LOCK_EX|LOCK_NB)` on `data_dir/instance.lock`; Windows uses a
+  `Local\` named mutex. A second launch signals the running instance to raise
+  its window and exits cleanly with status 0.
+- The browser file picker uses `cpui::FileDialog` on non-elevated launches and
+  automatically falls back to `browser_detect::pick_browser_file_dialog()`
+  (`zenity`/`kdialog`/`yad`/PowerShell/`osascript`) when elevated or when a
+  desktop portal is unavailable (common on older `glibc 2.24` X11 systems).
 
 ## Per-process proxy
 
@@ -287,10 +313,10 @@ a log line explaining why.
 
 ## Known limitations
 
-- The EIP browser file-picker uses each platform's stock dialog helper
-  (PowerShell on Windows, zenity/kdialog/yad on Linux, osascript on macOS);
-  on a desktop that ships none of them, pick a detected browser from the
-  list instead.
+- On Linux, `cpui::FileDialog` uses the desktop portal (or `zenity`/`kdialog`);
+  when elevated or when no portal is available, the fallback file-picker uses
+  `zenity`/`kdialog`/`yad`. On a desktop that ships none of them, pick a detected
+  browser from the list instead.
 - macOS compiles but is not exercised in CI.
 - The per-process proxy has no macOS backend.
 - **The per-process proxy does not put name resolution into the tunnel.** A
@@ -340,10 +366,6 @@ a log line explaining why.
   name to the local resolver (`/etc/hosts`, or a Windows hosts entry).
 - On GNOME the tray icon requires the AppIndicator/KStatusNotifierItem
   shell extension (KDE Plasma works out of the box).
-- Credentials are stored in plaintext in `gui_settings.json` (0600 on Unix)
-  and passed to `zju-connect` on its command line — visible in the process
-  list (`ps` / Process Explorer). This is an upstream CLI contract.
-
-## License
-
-MIT.
+- Credentials are stored in plaintext in `gui_settings.json` (`0600` on Unix)
+  and passed to `zju-connect` via a temporary `0600` `--config` file (never on
+  argv), which is deleted when the child exits.

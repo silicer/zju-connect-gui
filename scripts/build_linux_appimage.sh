@@ -14,7 +14,7 @@ cd "$REPO_ROOT"
 
 APP_NAME="zju-connect-gui"
 HOST_ARCH="$(uname -m)"
-TARGET_TRIPLE="${TARGET_TRIPLE:-x86_64-unknown-linux-musl}"
+TARGET_TRIPLE="${TARGET_TRIPLE:-x86_64-unknown-linux-gnu}"
 case "$TARGET_TRIPLE" in
   x86_64-*)  TARGET_ARCH="x86_64" ;;
   aarch64-*) TARGET_ARCH="aarch64" ;;
