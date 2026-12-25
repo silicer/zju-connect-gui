@@ -25,8 +25,8 @@ use crate::backend::relaunch_args::build_elevated_relaunch_args;
 use crate::backend::settings_store::{default_launch_options, prepare_options, UserSettingsStore};
 use crate::ui::bridge::{CpuiBridge, TrayUiAction, UiNotification, MAX_LOG_LINES};
 use crate::ui::captcha::{
-    decode_captcha_png, fit_display_size, format_captcha_payload, map_click_to_point, CaptchaPoint,
-    DecodedCaptcha,
+    decode_captcha_image, fit_display_size, format_captcha_payload, map_click_to_point,
+    CaptchaPoint, DecodedCaptcha,
 };
 use crate::ui::linux_display::apply_cjk_font_fallbacks;
 use crate::ui::tray::{load_app_icon, TrayManager};
@@ -336,7 +336,7 @@ impl ZjuConnectApp {
                 }
                 "captcha" => {
                     if let Some(b64) = ctx.manager.pending_captcha_base64() {
-                        match decode_captcha_png(&b64) {
+                        match decode_captcha_image(&b64) {
                             Ok(decoded) => decoded_captcha = Some(decoded),
                             Err(err) => captcha_error = Some(err),
                         }
@@ -574,7 +574,7 @@ impl ZjuConnectApp {
                 );
                 if !same_image {
                     self.captcha_points.clear();
-                    match decode_captcha_png(&base64) {
+                    match decode_captcha_image(&base64) {
                         Ok(decoded) => {
                             self.decoded_captcha = Some(decoded);
                             self.captcha_error = None;

@@ -1,4 +1,4 @@
-//! Graphical captcha PNG decoding, display-to-natural coordinate mapping, and
+//! Graphical captcha image decoding, display-to-natural coordinate mapping, and
 //! stdin JSON payload formatting.
 
 use base64::Engine;
@@ -24,10 +24,17 @@ pub struct CaptchaPoint {
     pub natural_y: i32,
 }
 
-/// Decode a base64-encoded PNG image into an RGBA8 `cpui::Bitmap`.
-pub fn decode_captcha_png(base64_png: &str) -> Result<DecodedCaptcha, String> {
+/// Decode a base64-encoded captcha image (PNG, JPEG, GIF, BMP, or WebP; with
+/// optional `data:<mime>;base64,` prefix) into an RGBA8 `cpui::Bitmap`.
+pub fn decode_captcha_image(base64_image: &str) -> Result<DecodedCaptcha, String> {
+    let trimmed = base64_image.trim();
+    let payload = trimmed
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(";base64,"))
+        .map(|(_, data)| data)
+        .unwrap_or(trimmed);
     let raw = base64::engine::general_purpose::STANDARD
-        .decode(base64_png.trim())
+        .decode(payload.trim())
         .map_err(|err| format!("验证码 Base64 解码失败：{err}"))?;
     let img = image::load_from_memory(&raw)
         .map_err(|err| format!("验证码图片解码失败：{err}"))?
@@ -170,9 +177,34 @@ mod tests {
     fn decodes_minimal_png() {
         // 1x1 opaque red PNG.
         const RED_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
-        let decoded = decode_captcha_png(RED_PNG_B64).expect("decode valid png");
+        let decoded = decode_captcha_image(RED_PNG_B64).expect("decode valid png");
         assert_eq!((decoded.natural_width, decoded.natural_height), (1, 1));
         assert_eq!(decoded.bitmap.size(), (1, 1));
+    }
+
+    #[test]
+    fn decodes_minimal_jpeg() {
+        let mut img = image::RgbImage::new(2, 2);
+        for pixel in img.pixels_mut() {
+            *pixel = image::Rgb([220, 40, 40]);
+        }
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut bytes, image::ImageFormat::Jpeg)
+            .expect("encode jpeg");
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes.into_inner());
+
+        let decoded = decode_captcha_image(&b64).expect("decode raw jpeg base64");
+        assert_eq!((decoded.natural_width, decoded.natural_height), (2, 2));
+        assert_eq!(decoded.bitmap.size(), (2, 2));
+
+        let data_uri = format!("data:image/jpeg;base64,{b64}");
+        let decoded_uri = decode_captcha_image(&data_uri).expect("decode jpeg data URI");
+        assert_eq!(
+            (decoded_uri.natural_width, decoded_uri.natural_height),
+            (2, 2)
+        );
+        assert_eq!(decoded_uri.bitmap.size(), (2, 2));
     }
 
     #[test]

@@ -17,10 +17,17 @@ publish = false
 members = ["src/backend/proxy/perproc/ebpf"]
 default-members = ["."]
 
+[features]
+default = []
+# Prefer X11 (Xorg / XWayland) over Wayland on Linux when DISPLAY is set.
+# Enabled by `scripts/build_linux_legacy.sh` so older glibc 2.24 desktops
+# (e.g. UOS v20) scale cleanly via X11 / XWayland instead of legacy Wayland.
+prefer-x11 = []
+
 [dependencies]
 cpui = "0.4"
 cpui-desktop = "0.4"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "1"

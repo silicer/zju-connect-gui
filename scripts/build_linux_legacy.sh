@@ -39,8 +39,8 @@ done
 # broken per-process proxy (target kernel is 5.15+, which supports eBPF).
 export ZJU_PERPROC_REQUIRE_EBPF="${ZJU_PERPROC_REQUIRE_EBPF:-1}"
 
-echo "==> cargo zigbuild --release --target ${ZIGBUILD_TARGET}"
-cargo zigbuild --release --target "${ZIGBUILD_TARGET}"
+echo "==> cargo zigbuild --release --target ${ZIGBUILD_TARGET} --features prefer-x11"
+cargo zigbuild --release --target "${ZIGBUILD_TARGET}" --features prefer-x11
 
 if [[ ! -x "$BINARY" ]]; then
   echo "error: built binary not found at $BINARY" >&2

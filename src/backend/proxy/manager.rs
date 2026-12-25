@@ -739,7 +739,17 @@ impl ProxyManager {
             // and only falls back to start_kill on grace-period expiry.
             .kill_on_drop(true);
         configure_child_process(&mut command);
-        let mut child = command.spawn().map_err(|err| {
+        // `tokio::process::Command::spawn` registers Unix SIGCHLD / pipe I/O on the
+        // calling thread's ambient Tokio reactor. `ProxyManager::start` is called
+        // from the `cpui` main thread (outside the runtime), so enter our owned
+        // runtime handle strictly for `spawn()`. Keeping the guard scoped ensures
+        // teardown helpers like `stop_proxy_blocking` never mistake the UI thread
+        // for a Tokio worker thread.
+        let mut child = {
+            let _rt_guard = self.inner.runtime.enter();
+            command.spawn()
+        }
+        .map_err(|err| {
             remove_child_config(&child_config_path);
             StartError::Spawn(err)
         })?;

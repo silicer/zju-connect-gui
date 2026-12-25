@@ -11,9 +11,9 @@ this repository.
   HTTP server.
 - Async: tokio multi-thread runtime runs in the background while `cpui::run`
   owns the main thread; child supervision lives in `src/backend/proxy/manager.rs`.
-- Image decoding: `image` (PNG-only) is an unconditional dependency across all
-  platforms (including macOS) for decoding `assets/gemini.png` and graphical
-  captcha PNGs into `cpui::Bitmap`.
+- Image decoding: `image` (PNG/JPEG/GIF/BMP/WebP) is an unconditional dependency
+  across all platforms (including macOS) for decoding `assets/gemini.png` and
+  graphical captchas into `cpui::Bitmap`.
 
 ## Hard rules
 
@@ -197,9 +197,9 @@ fully static `musl` binary.
   base glibc/gcc libraries (`libc.so.6`, `libm.so.6`, `libdl.so.2`,
   `libpthread.so.0`, `librt.so.1`, `libgcc_s.so.1`, `ld-linux-*.so.*`).
 - The **`legacy`** target (`scripts/build_linux_legacy.sh`) builds
-  `aarch64-unknown-linux-gnu.2.24` with `cargo-zigbuild` + Zig `0.13.0`,
-  asserting both that every required `GLIBC_*` symbol version is `<= 2.24` and
-  that `DT_NEEDED` stays inside the minimal base whitelist.
+  `aarch64-unknown-linux-gnu.2.24` with `--features prefer-x11`, `cargo-zigbuild`,
+  and Zig `0.13.0`, asserting both that every required `GLIBC_*` symbol version
+  is `<= 2.24` and that `DT_NEEDED` stays inside the minimal base whitelist.
 - On non-elevated Linux desktops where `xdg-desktop-portal` is absent (common
   on older `glibc 2.24` X11 systems), `cpui::FileDialog` returns `Unavailable`
   and the UI automatically falls back to `browser_detect::pick_browser_file_dialog()`.

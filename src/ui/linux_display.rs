@@ -149,6 +149,55 @@ fn is_safe_user_file(path: &std::path::Path, expected_uid: u32) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn should_prefer_x11(
+    backend_override: Option<&str>,
+    has_display: bool,
+    has_wayland: bool,
+    default_prefer_x11: bool,
+) -> bool {
+    if !has_display || !has_wayland {
+        return false;
+    }
+    match backend_override.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("wayland") => false,
+        Some(v) if v.eq_ignore_ascii_case("x11") => true,
+        _ => default_prefer_x11,
+    }
+}
+
+/// Prefer the X11 (Xorg / XWayland) display backend over Wayland when both
+/// `DISPLAY` and Wayland variables are set and either `prefer-x11` is enabled
+/// (used by the `legacy` ARM64 `glibc 2.24` build for UOS v20 scaling) or
+/// `ZJU_GUI_BACKEND=x11` is set. Set `ZJU_GUI_BACKEND=wayland` to opt back in.
+///
+/// Safety: call once at the very beginning of `main()`, right after
+/// [`recover_root_display_env`], before starting the Tokio runtime or spawning
+/// any background threads, so `std::env::remove_var` is strictly
+/// single-threaded.
+#[cfg(target_os = "linux")]
+pub fn configure_linux_display_backend() {
+    let override_val = std::env::var("ZJU_GUI_BACKEND").ok();
+    let display = std::env::var("DISPLAY").ok();
+    let has_display = display.as_deref().is_some_and(|v| !v.is_empty());
+    let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WAYLAND_SOCKET").is_some_and(|v| !v.is_empty());
+
+    if should_prefer_x11(
+        override_val.as_deref(),
+        has_display,
+        has_wayland,
+        cfg!(feature = "prefer-x11"),
+    ) {
+        log::info!(
+            "preferring X11 display backend (DISPLAY={}); clearing WAYLAND_DISPLAY/WAYLAND_SOCKET",
+            display.unwrap_or_default()
+        );
+        std::env::remove_var("WAYLAND_DISPLAY");
+        std::env::remove_var("WAYLAND_SOCKET");
+    }
+}
+
 /// Append modern and legacy CJK fallback fonts so Chinese text renders cleanly
 /// across Windows, macOS, modern Linux, and older `glibc 2.24` distributions.
 pub fn apply_cjk_font_fallbacks(mut options: Options) -> Options {
@@ -201,4 +250,24 @@ pub unsafe extern "C" fn memfd_create(
     flags: libc::c_uint,
 ) -> libc::c_int {
     libc::syscall(libc::SYS_memfd_create, name, flags) as libc::c_int
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::should_prefer_x11;
+
+    #[test]
+    fn prefers_x11_according_to_feature_and_env_override() {
+        assert!(!should_prefer_x11(None, true, true, false));
+        assert!(should_prefer_x11(None, true, true, true));
+        assert!(should_prefer_x11(Some("x11"), true, true, false));
+        assert!(should_prefer_x11(Some(" X11 "), true, true, false));
+        assert!(!should_prefer_x11(Some("wayland"), true, true, true));
+        assert!(!should_prefer_x11(Some("WAYLAND"), true, true, true));
+        // Fall back to Wayland when no X11 DISPLAY is present.
+        assert!(!should_prefer_x11(None, false, true, true));
+        assert!(!should_prefer_x11(Some("x11"), false, true, true));
+        // Nothing to clear when Wayland is not set.
+        assert!(!should_prefer_x11(None, true, false, true));
+    }
 }

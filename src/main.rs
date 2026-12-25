@@ -380,9 +380,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     platform::init_console_for_signaling();
 
     // On Linux running as root (e.g. plain `sudo`), recover display env vars
-    // before creating the Tokio runtime or spawning any background threads.
+    // and select the preferred display backend before creating the Tokio
+    // runtime or spawning any background threads.
     #[cfg(target_os = "linux")]
     ui::recover_root_display_env();
+    #[cfg(target_os = "linux")]
+    ui::configure_linux_display_backend();
 
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let relaunch = parse_elevated_relaunch_args(&argv).unwrap_or_default();

@@ -186,6 +186,75 @@ fn lifecycle_with_mock_binary_streams_logs_and_stops_cleanly() {
 }
 
 #[test]
+fn start_from_non_tokio_thread_spawns_and_stops_cleanly() {
+    let rt = Runtime::new().unwrap();
+    let tmp = TempDir::new().unwrap();
+    let app_dir = tmp.path().to_path_buf();
+
+    let body =
+        "#!/bin/sh\necho 'VPN client started'\nwhile read -r line; do echo got=\"$line\"; done\n";
+    let bin = write_mock_binary(&app_dir, body);
+
+    let bridge = Arc::new(CapturingBridge::default());
+    let cfg = ProxyManagerConfig {
+        binary_path: Some(bin),
+        ..ProxyManagerConfig::default()
+    };
+    let manager = ProxyManager::with_config(app_dir, rt.handle().clone(), cfg);
+    manager.set_ui(bridge.clone());
+
+    // Intentionally do NOT call `rt.enter()`: mirrors `cpui`'s main thread.
+    manager.start(base_options()).unwrap();
+
+    rt.block_on(async {
+        for _ in 0..50 {
+            let logs: Vec<String> = bridge
+                .snapshot()
+                .into_iter()
+                .filter_map(|e| match e {
+                    ProxyEvent::Log(line) => Some(line),
+                    _ => None,
+                })
+                .collect();
+            if logs.iter().any(|l| l.contains("VPN client started")) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!(
+            "did not observe 'VPN client started' log within 2.5s; events={:?}",
+            bridge.snapshot()
+        );
+    });
+
+    manager.stop().unwrap();
+
+    rt.block_on(async {
+        for _ in 0..100 {
+            let saw_stopped = bridge.snapshot().iter().any(|e| {
+                matches!(
+                    e,
+                    ProxyEvent::State {
+                        state: ProxyState::Stopped,
+                        ..
+                    }
+                )
+            });
+            if saw_stopped {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!(
+            "supervisor did not emit Stopped within 5s; events={:?}",
+            bridge.snapshot()
+        );
+    });
+
+    assert!(!manager.is_running());
+}
+
+#[test]
 fn shutdown_kills_sigint_ignoring_child_and_rejects_new_starts() {
     let rt = Runtime::new().unwrap();
     let _guard = rt.enter();

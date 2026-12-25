@@ -10,4 +10,4 @@ pub mod tray;
 pub use app::{run_app, AppContext};
 pub use bridge::{CpuiBridge, DrainedUpdates, TrayUiAction, UiNotification, MAX_LOG_LINES};
 #[cfg(target_os = "linux")]
-pub use linux_display::recover_root_display_env;
+pub use linux_display::{configure_linux_display_backend, recover_root_display_env};
